@@ -138,6 +138,11 @@ class TemplateTests(unittest.TestCase):
             self.assertIn(marker, setup)
         self.assertNotRegex(setup, r"__APP___", "use __APP_ID__ for the Nginx upstream name (dashes are not valid there)")
 
+    def test_setup_guide_warns_dispatch_needs_the_default_branch(self):   # regression: the Rollback button did not exist
+        sec = re.search(r"^## 9\. .*?(?=^## 10\. )", (T / "deploy/SETUP.md").read_text(), re.S | re.M).group(0)
+        for marker in ("branche par défaut", "workflow_dispatch", "### 9A. Sur la machine", "--action rollback", "### 9B."):
+            self.assertIn(marker, sec)
+
     def test_scripts_are_strict_and_executable(self):
         for s in ("release.sh", "deploy.sh", "bootstrap.sh"):
             p = T / "deploy" / s; text = p.read_text()

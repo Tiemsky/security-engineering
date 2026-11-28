@@ -247,11 +247,29 @@ Apache : vhost avec `ProxyPreserveHost On`, `RequestHeader set X-Forwarded-Proto
 
 ## 9. Tester le rollback
 
-Le rollback revient à la **release précédente** : il faut donc **deux** déploiements réussis.
-Après le second : *Actions → Rollback → Run workflow* → environnement `<env>`. Pour **staging**, choisis
-*Use workflow from : `develop`* (l'environnement staging n'accepte que `develop`). Le site doit revenir à la
-version d'avant (migrations **non** annulées : elles doivent rester rétro-compatibles). Puis redéploie la dernière.
-Historique sur la machine : `sudo __APP__-release --env <env> --action status`.
+Le rollback revient à la **release précédente** : il faut donc **deux** déploiements réussis (deux commits
+différents ; redéployer le même commit ne compte pas). Les migrations ne sont **pas** annulées : elles doivent
+rester rétro-compatibles. Un second rollback revient à la version la plus récente.
+
+⚠️ **Le bouton « Run workflow » n'existe que pour un fichier présent sur la branche par défaut** (souvent `main`).
+C'est une règle GitHub pour les workflows lancés à la main (`workflow_dispatch`) : tant que `rollback.yml` (ou
+`deploy-production.yml`) n'est que sur `develop`, il n'apparaît pas dans *Actions*.
+Branche par défaut : `gh repo view <owner>/<repo> --json defaultBranchRef --jq .defaultBranchRef.name`.
+Attention : merger vers `main` déclenche un **déploiement en production** si un workflow se lance sur push `main`.
+
+### 9A. Sur la machine (marche tout de suite, même script que le workflow)
+```bash
+sudo __APP__-release --env <env> --action status      # noter « current » et « previous »
+sudo __APP__-release --env <env> --action rollback
+curl -fsS -o /dev/null -w '%{http_code}\n' https://<domaine>/up          # attendu : 200
+sudo __APP__-release --env <env> --action status      # « current » = l'ancien « previous »
+```
+Des `curl: (56) Connection reset` pendant le health check sont normaux : le conteneur démarre, le script réessaie.
+
+### 9B. Depuis GitHub (quand `rollback.yml` est sur la branche par défaut)
+*Actions → Rollback → Run workflow* → environnement `<env>`. Pour **staging**, choisis
+*Use workflow from : `develop`* (l'environnement staging n'accepte que `develop`) ; pour **production**, `main`.
+Puis redéploie la dernière version (second rollback, ou *Deploy staging* sur le dernier commit).
 
 ## 10. Protections GitHub (recommandé)
 - Branches `main` et `develop` : PR obligatoire + check **CI** requis, pas de force-push.
@@ -280,5 +298,6 @@ Historique sur la machine : `sudo __APP__-release --env <env> --action status`.
 | `contains a single quote or newline` | Valeur non représentable | La stocker en base64 et la décoder dans l'app |
 | `failed its health check` | La nouvelle version ne répond pas sur `/up` | Logs du conteneur dans le job ; l'ancienne version sert toujours |
 | `nginx -t failed — upstream restored` | Config Nginx invalide | Rien n'a basculé ; corriger le vhost (étape 8) |
+| Pas de bouton **Rollback** / *Run workflow* dans *Actions* | Fichier absent de la branche par défaut | Merger sur la branche par défaut, ou rollback sur la machine (§9A) |
 | `grep` ne trouve pas le vhost | `sites-enabled` = liens symboliques | Chercher dans `sites-available`, par port |
 | Image Trivy en échec | CVE HIGH/CRITICAL corrigeable | Mettre à jour l'image de base / les paquets ; exception motivée et datée dans `.trivyignore` |
