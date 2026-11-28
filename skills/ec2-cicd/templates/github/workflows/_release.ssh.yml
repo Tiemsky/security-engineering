@@ -26,6 +26,17 @@ jobs:
     env:
       SHA: ${{ github.sha }}
     steps:
+      - name: Check pipeline configuration (repository variables)
+        env:
+          APP_NAME: ${{ vars.APP_NAME }}
+        run: |
+          if [ -z "$APP_NAME" ]; then
+            echo "::error title=Missing variable APP_NAME::APP_NAME is not set. Set it in Settings → Secrets and variables → Actions → Variables (deploy/SETUP.md)."; exit 1
+          elif ! [[ "$APP_NAME" =~ ^[a-z][a-z0-9-]{1,40}$ ]]; then
+            echo "::error title=Invalid variable APP_NAME::APP_NAME='$APP_NAME' must be a lowercase slug (it names the image and the host user)."; exit 1
+          fi
+          echo "configuration OK"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,13 +102,28 @@ jobs:
       contents: read
       packages: read          # the host pulls with this job's short-lived token
     steps:
-      - name: Refuse to connect without a pinned host key
+      # Also the only check on a rollback. Reports secret NAMES only, never values.
+      - name: Check pipeline configuration (pinned host key + environment secrets)
         env:
-          FP: ${{ secrets.DEPLOY_SSH_FINGERPRINT }}
-          ENVB64: ${{ secrets.ENV_FILE_B64 }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_FINGERPRINT: ${{ secrets.DEPLOY_SSH_FINGERPRINT }}
+          ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
         run: |
-          [ -n "$FP" ] || { echo "::error::DEPLOY_SSH_FINGERPRINT is empty — MITM protection is mandatory"; exit 1; }
-          [ -n "$ENVB64" ] || { echo "::error::ENV_FILE_B64 is empty for ${{ inputs.environment }}"; exit 1; }
+          bad=0
+          [ -n "$APP_NAME" ] || { echo "::error title=Missing variable APP_NAME::APP_NAME is not set (repository variables, deploy/SETUP.md)."; bad=1; }
+          for s in DEPLOY_SSH_HOST DEPLOY_SSH_KEY DEPLOY_SSH_FINGERPRINT ENV_FILE_B64; do
+            [ -n "${!s:-}" ] || { echo "::error title=Missing secret $s::$s is empty. Set it in Settings → Environments → $ENVIRONMENT → Environment secrets (deploy/SETUP.md, SSH mode)."; bad=1; }
+          done
+          [ -z "$DEPLOY_SSH_FINGERPRINT" ] || [[ "$DEPLOY_SSH_FINGERPRINT" =~ ^SHA256: ]] \
+            || { echo "::error title=Invalid secret DEPLOY_SSH_FINGERPRINT::expected 'SHA256:…' (ssh-keyscan -t ed25519 <host> | ssh-keygen -lf -). MITM protection is mandatory."; bad=1; }
+          if [ "$bad" != 0 ]; then
+            echo "### ❌ Pipeline not configured for $ENVIRONMENT — see deploy/SETUP.md (nothing was deployed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "configuration OK for $ENVIRONMENT"
 
       - name: Release over SSH (restricted user, single sudo entrypoint)
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
