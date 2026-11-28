@@ -60,7 +60,7 @@ Read before writing anything, and quote what you found in the report:
 4. **Fill every `__PLACEHOLDER__`** from discovery: `__APP__` (lowercase slug), `__PHP_VERSION__`,
    `__PHP_EXTENSIONS__` (same as the image), `__DOCKERFILE__`, `__CONTAINER_PORT__`, `__STATEFUL_SERVICES__`,
    `__WORKER_SERVICES__`, `__GITHUB_REPO__`, `__AWS_REGION__`, `__PROXY__`, `__TRANSPORT__`, `__REGISTRY__`,
-   `__SECRETS__`, `__STAGING_PORTS__`, `__PRODUCTION_PORTS__`.
+   `__SECRETS__`, `__STAGING_PORTS__`, `__PRODUCTION_PORTS__`, `__APP_ID__` (the slug with `-` → `_`, e.g. `dor_api`: Nginx upstream name prefix).
 5. **Adapt, do not invent**: port the real topology into `deploy/docker-compose.yml` (keep existing volume and
    network names; on an adopted host keep the stateful services' `container_name` so compose does not recreate
    the database, and set `--compose-project` in SETUP.md), the CI database service to the real engine, the

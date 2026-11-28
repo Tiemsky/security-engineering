@@ -97,6 +97,18 @@ if [ ! -f "$UPSTREAM" ]; then   # initial target = blue (first deploy starts blu
   chmod 0644 "$UPSTREAM"
 fi
 
+# Nginx: declare the named upstream once, in http{} context (conf.d), so a vhost only has to say
+# `proxy_pass http://<app>_<env>;`. Unused until a vhost references it; removed again if nginx -t fails.
+UPSTREAM_NAME="${APP//-/_}_${ENV_NAME}"
+if [ "$PROXY" = nginx ]; then
+  NGX_CONF="/etc/nginx/conf.d/$APP-$ENV_NAME-upstream.conf"
+  install -d -m 0755 /etc/nginx/conf.d
+  printf '# Managed by bootstrap.sh — %s/%s blue/green target (rewritten by deploy.sh in %s)\nupstream %s { include %s; keepalive 16; }\n' \
+    "$APP" "$ENV_NAME" "$UPSTREAM" "$UPSTREAM_NAME" "$UPSTREAM" > "$NGX_CONF"
+  chmod 0644 "$NGX_CONF"
+  nginx -t >/dev/null 2>&1 || { rm -f "$NGX_CONF"; die "nginx -t failed with $NGX_CONF — removed; check that nginx.conf includes conf.d/*.conf"; }
+fi
+
 if [ "$MODE" = ssh ]; then
   U="$APP-deploy"
   # useradd leaves the password field as "!" (no password login possible); auth is key-only.
@@ -125,10 +137,12 @@ if [ "$PROXY" = apache ]; then cat <<EOF
      Include $UPSTREAM
 EOF
 else cat <<EOF
-     upstream ${APP//-/_}_${ENV_NAME} { include $UPSTREAM; keepalive 16; }
-     # in the server {} block:
-     location / { proxy_pass http://${APP//-/_}_${ENV_NAME}; proxy_set_header Host \$host;
+     # upstream "$UPSTREAM_NAME" is already declared in /etc/nginx/conf.d/$APP-$ENV_NAME-upstream.conf
+     # existing vhost: replace its old  proxy_pass http://127.0.0.1:<old-port>;  by  proxy_pass http://$UPSTREAM_NAME;
+     # new vhost, in the server {} block:
+     location / { proxy_pass http://$UPSTREAM_NAME; proxy_set_header Host \$host;
                   proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; }
+     # then: sudo nginx -t && sudo systemctl reload nginx   (see deploy/SETUP.md §8)
 EOF
 fi
 if [ "$MODE" = ssm ]; then cat <<EOF

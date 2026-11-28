@@ -1,119 +1,284 @@
-# CI/CD — __APP__ (EC2, staging + production)
+# Déploiement — __APP__ (EC2, staging + production)
 
-Généré par l'agent `cicd-engineer` (skill `ec2-cicd`). Ce fichier liste **tout ce qui
-doit être fait à la main, une seule fois**. La pipeline ne crée ni secret, ni rôle, ni serveur.
+Généré par l'agent `cicd-engineer` (skill `ec2-cicd`). Ce guide liste **tout ce qui se fait à la main, une seule fois**.
+La pipeline ne crée ni serveur, ni rôle, ni secret : elle utilise ce que tu prépares ici.
 
 | | |
 |---|---|
 | Branches | `develop` → **staging**, `main` → **production** (approbation requise) |
 | Transport | __TRANSPORT__ |
 | Registry | __REGISTRY__ |
-| Secrets runtime | __SECRETS__ |
-| Proxy | __PROXY__ — ports blue/green staging `__STAGING_PORTS__`, production `__PRODUCTION_PORTS__` |
+| Secrets de l'app | __SECRETS__ |
+| Proxy sur la machine | __PROXY__ — ports blue/green staging `__STAGING_PORTS__`, production `__PRODUCTION_PORTS__` |
+| Dépôt GitHub | `__GITHUB_REPO__` — région AWS `__AWS_REGION__` |
 
-## Flux
+## Comment ça marche
 
 ```
-PR ──► CI (Pint, Larastan, tests, composer/npm audit, gitleaks)
-push develop/main ──► CI ──► build image + bundle ──► Trivy (HIGH/CRITICAL corrigeables = échec)
-   ──► push <repo>:<sha> + <repo>:release-<sha> (tags immuables)
-   ──► job "deploy" dans l'environnement GitHub (production : attend un reviewer)
-   ──► OIDC → rôle de déploiement → SSM send-command "__APP__-<env>-release"
-   ──► sur l'EC2 : /usr/local/sbin/__APP__-release → .env depuis SSM → deploy.sh (blue/green)
+PR ─► CI (Pint, Larastan, tests, composer/npm audit, gitleaks)
+push develop/main ─► CI ─► build image + bundle ─► Trivy (HIGH/CRITICAL corrigeables = échec)
+  ─► ECR <repo>:<sha> + <repo>:release-<sha> (tags immuables)
+  ─► job « deploy » dans l'environnement GitHub (production : attend ton approbation)
+  ─► OIDC → rôle AWS temporaire → commande SSM « __APP__-<env>-release » (pas de SSH)
+  ─► sur la machine : .env généré depuis SSM → migrations → slot inactif (blue/green)
+     → /up OK → bascule du proxy → arrêt de l'ancien slot
 ```
+Si une étape échoue avant la bascule, **l'ancienne version continue de servir**. Chaque job commence
+par un contrôle de configuration qui dit exactement quelle variable manque et où la définir.
 
-Rollback : workflow **Rollback** (manuel, même approbation) → bascule sur la release précédente
-gardée sur la machine. Les migrations ne sont **pas** annulées : elles doivent rester rétro-compatibles
-(expand → migrate → contract sur deux releases).
+## Choisis ton parcours
+
+| Situation | Étapes |
+|---|---|
+| **A. Nouveau projet** (rien ne tourne encore sur la machine) | 1 → 2 → 3 → 4 → **5A** → 6 → 7 → **8A** → 9 → 10 |
+| **B. Projet existant** à migrer (un ancien déploiement tourne déjà) | 1 → 2 → 3 → 4 → **5B** → 6 → 7 → **8B** → 9 → 10 → **11** |
+
+Fais d'abord **staging** de bout en bout, puis recommence les étapes 3 à 10 avec `production`.
 
 ---
 
-## 1. AWS — une fois par compte
+## 1. Outils et vocabulaire (5 min)
 
-Le fournisseur OIDC GitHub est unique par compte AWS. S'il n'existe pas encore :
-`CreateOidcProvider=true` sur la **première** stack « shared » du compte (étape 2).
+- **Console AWS** : https://console.aws.amazon.com, avec un compte **administrateur**.
+- **Région** ≠ **zone** : `us-east-1` est une région, `us-east-1f` une zone (un datacenter). On utilise
+  toujours la **région** = le nom sans la lettre finale. Choisis-la en haut à droite de la console.
+- **CloudShell** : icône **`>_`** en haut de la console — un terminal déjà authentifié avec ton compte
+  admin. **Toutes les commandes `aws …` de ce guide se lancent dans CloudShell**, jamais en SSH sur le
+  serveur (le serveur a son propre rôle, volontairement limité : `AccessDeniedException` si tu essaies).
+- **`gh`** sur ton poste (`gh auth status` doit être OK) pour les réglages GitHub.
+- Envoyer un fichier dans CloudShell : *Actions → Upload file*.
 
-## 2. AWS — une fois par application
+## 2. Ressources AWS de l'application — une fois par app (5 min)
 
-```bash
-aws cloudformation deploy --stack-name __APP__-cicd-shared \
-  --template-file deploy/aws/app-shared.cfn.yml --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides AppName=__APP__ GitHubRepo=__GITHUB_REPO__ CreateOidcProvider=false
-aws cloudformation describe-stacks --stack-name __APP__-cicd-shared --query 'Stacks[0].Outputs'
-```
-→ `RepositoryUri` et `BuildRoleArn` vont dans les variables GitHub (étape 6).
-
-## 3. AWS — une fois par environnement (`staging`, puis `production`)
-
-```bash
-aws cloudformation deploy --stack-name __APP__-cicd-<env> \
-  --template-file deploy/aws/app-env.cfn.yml --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides AppName=__APP__ Environment=<env> GitHubRepo=__GITHUB_REPO__ \
-    InstanceRoleName=<rôle IAM du profil d'instance de l'EC2>
-```
-→ `DeployRoleArn` va dans la variable **d'environnement** GitHub `AWS_DEPLOY_ROLE_ARN`.
-
-## 4. EC2 — une fois par machine et par environnement
-
-1. Le rôle de l'instance a `AmazonSSMManagedInstanceCore` (+ la policy `__APP__-<env>-instance` attachée par la stack).
-2. **Tag** de l'instance : `Deploy-__APP__-<env>` = `true`. Le rôle de déploiement ne peut cibler que ce tag.
-   Une clé par app et par environnement : une machine partagée porte simplement plusieurs tags
-   (ex. `Deploy-dor-api-production=true` et `Deploy-boursepay-production=true`).
-3. Security group : **aucun port 22 entrant** n'est nécessaire (accès admin : Session Manager).
-   80/443 uniquement depuis l'ALB ou Internet selon l'architecture. Les slots blue/green écoutent sur `127.0.0.1`.
-4. Secrets → Parameter Store (SecureString), **une clé par paramètre** :
+1. Récupère les deux modèles sur ton poste (sans changer de branche) puis envoie-les dans CloudShell :
    ```bash
-   aws ssm put-parameter --type SecureString --name /__APP__/<env>/APP_KEY --value 'base64:…'
-   aws ssm put-parameter --type SecureString --name /__APP__/<env>/DB_PASSWORD --value '…'
+   git fetch origin && git show origin/develop:deploy/aws/app-shared.cfn.yml > ~/Downloads/app-shared.cfn.yml \
+     && git show origin/develop:deploy/aws/app-env.cfn.yml > ~/Downloads/app-env.cfn.yml
    ```
-   Valeurs interdites : apostrophe `'` et retour à la ligne (stocker en base64). Le `.env` est
-   régénéré à **chaque** déploiement : une rotation = `put-parameter --overwrite` puis redéploiement.
-5. Préparer la machine (Session Manager, en root), depuis un checkout du dossier `deploy/` :
+2. Dans CloudShell — le fournisseur OIDC GitHub existe-t-il déjà dans le compte (un seul par compte) ?
    ```bash
-   sudo deploy/bootstrap.sh --app __APP__ --env <env> --mode ssm --registry ecr \
-     --image-repo <RepositoryUri> --region __AWS_REGION__ --proxy __PROXY__ \
-     --blue-port <port-blue> --green-port <port-green> [--compose-project <nom-existant>]
+   aws iam list-open-id-connect-providers | grep -q token.actions.githubusercontent.com && echo "OIDC: existe" || echo "OIDC: à créer"
    ```
-   Le script affiche le bloc à ajouter au vhost __PROXY__ (TLS : certbot sur le vhost ou ALB + ACM).
-   **Machine déjà en production** : passer `--compose-project` avec le nom de projet compose actuel,
-   sinon compose crée des volumes **vides** au lieu de rattacher les données existantes.
-6. Vérifier : `sudo __APP__-release --env <env> --action status`
+3. Crée les ressources partagées — **`true` seulement si « à créer »**, sinon `false` :
+   ```bash
+   aws cloudformation deploy --stack-name __APP__-cicd-shared --template-file app-shared.cfn.yml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AppName=__APP__ GitHubRepo=__GITHUB_REPO__ CreateOidcProvider=false
+   ```
+   Attendu : `Successfully created/updated stack`. Crée le dépôt ECR `__APP__` (tags immuables, scan) et le
+   rôle `__APP__-gh-build` (utilisable seulement depuis `main`/`develop` de `__GITHUB_REPO__`).
 
-## 5. GitHub — environnements
+## 3. La machine de l'environnement (10 min) — remplace `<env>` par `staging` ou `production`
 
-`Settings → Environments` :
+1. **EC2 → Instances** : clique sur la machine. Note l'**ID** (`i-…`) et le champ **Rôle IAM**.
+2. **Rôle IAM** :
+   - *vide* → **IAM → Rôles → Créer un rôle** → Service AWS → **EC2** → coche `AmazonSSMManagedInstanceCore`
+     → nom `__APP__-<env>-ec2` → créer ; puis **EC2 → instance → Actions → Sécurité → Modifier le rôle IAM**.
+   - *déjà rempli* → vérifie que la policy SSM y est, sinon ajoute-la :
+     ```bash
+     aws iam list-attached-role-policies --role-name <NOM_DU_ROLE> --query 'AttachedPolicies[].PolicyName' --output text
+     aws iam attach-role-policy --role-name <NOM_DU_ROLE> --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+     ```
+   ⚠️ Si ce rôle est **partagé par plusieurs applications**, chacune pourra lire les secrets des autres
+   (`/__APP__/<env>/*`). Acceptable en staging ; en production préfère une machine ou un rôle dédié.
+3. **La machine est-elle joignable par SSM ?** (attendre ~5 min après l'ajout du rôle)
+   ```bash
+   aws ssm describe-instance-information --query 'InstanceInformationList[].[InstanceId,PingStatus]' --output text
+   ```
+   Ton ID doit être `Online`. Sinon, sur le serveur : `sudo snap restart amazon-ssm-agent`, puis réessaie.
+4. **Ressources de l'environnement + tag** :
+   ```bash
+   aws cloudformation deploy --stack-name __APP__-cicd-<env> --template-file app-env.cfn.yml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AppName=__APP__ Environment=<env> GitHubRepo=__GITHUB_REPO__ InstanceRoleName=<NOM_DU_ROLE>
+   aws ec2 create-tags --resources <INSTANCE_ID> --tags Key=Deploy-__APP__-<env>,Value=true
+   ```
+   Le rôle de déploiement ne peut lancer **que** la commande `__APP__-<env>-release`, et **seulement** sur les
+   machines portant ce tag. Une machine partagée porte simplement un tag par app et par environnement.
+5. **Les valeurs pour GitHub** :
+   ```bash
+   for s in __APP__-cicd-shared __APP__-cicd-<env>; do aws cloudformation describe-stacks --stack-name $s --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text; done
+   ```
 
-| Environnement | Règles |
-|---|---|
-| `staging` | Deployment branches : `develop` uniquement. Variable `AWS_DEPLOY_ROLE_ARN`. |
-| `production` | Deployment branches : `main` uniquement. **Required reviewers** (≥1), *Prevent self-review*. Variable `AWS_DEPLOY_ROLE_ARN`. |
+## 4. GitHub — variables et environnements (5 min, sur ton poste)
 
-## 6. GitHub — variables du dépôt
+Ce sont des **variables**, pas des secrets : aucune valeur sensible. En mode SSM, **aucun secret GitHub**.
+```bash
+R=__GITHUB_REPO__
+gh variable set APP_NAME           --repo $R --body __APP__
+gh variable set AWS_REGION         --repo $R --body __AWS_REGION__
+gh variable set ECR_REPOSITORY     --repo $R --body <RepositoryUri>
+gh variable set AWS_BUILD_ROLE_ARN --repo $R --body <BuildRoleArn>
+```
+Environnement **staging** (déployable seulement depuis `develop`) :
+```bash
+gh api -X PUT repos/$R/environments/staging --input - <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+gh api -X POST repos/$R/environments/staging/deployment-branch-policies -f name=develop
+gh variable set AWS_DEPLOY_ROLE_ARN --repo $R --env staging --body <DeployRoleArn de la stack staging>
+```
+Environnement **production** (depuis `main`, **ton approbation** à chaque déploiement) :
+```bash
+ME=$(gh api user --jq .id)
+gh api -X PUT repos/$R/environments/production --input - <<< "{\"reviewers\":[{\"type\":\"User\",\"id\":$ME}],\"deployment_branch_policy\":{\"protected_branches\":false,\"custom_branch_policies\":true}}"
+gh api -X POST repos/$R/environments/production/deployment-branch-policies -f name=main
+gh variable set AWS_DEPLOY_ROLE_ARN --repo $R --env production --body <DeployRoleArn de la stack production>
+```
+Seul développeur ? N'active pas *Prevent self-review* : tu ne pourrais plus approuver tes propres déploiements.
+Équivalent web : *Settings → Environments* et *Settings → Secrets and variables → Actions → Variables*.
 
-`Settings → Secrets and variables → Actions → Variables` (ce ne sont **pas** des secrets) :
-`APP_NAME=__APP__`, `AWS_REGION=__AWS_REGION__`, `ECR_REPOSITORY=<RepositoryUri>`, `AWS_BUILD_ROLE_ARN=<BuildRoleArn>`.
+Vérification : `gh variable list --repo $R` et `gh variable list --repo $R --env <env>`.
 
-En mode SSM, **aucun secret GitHub** n'est nécessaire. Supprimez les anciens (`*_SSH_KEY`, `*_ENV_FILE_BASE64`…)
-une fois le premier déploiement réussi.
+## 5. Les secrets de l'application → SSM Parameter Store
 
-## 7. GitHub — protections
+Une clé = un paramètre chiffré `/__APP__/<env>/CLÉ`. Le `.env` est **regénéré à chaque déploiement**
+(fichier `0640`, monté en lecture seule) : une rotation = modifier le paramètre puis redéployer.
+Interdits dans une valeur : apostrophe `'` et retour à la ligne (stocker ces valeurs en base64).
 
-- Branches `main` et `develop` : PR obligatoire, check **CI** requis, pas de force-push.
-- `Settings → Code security` : Dependabot alerts + secret scanning / push protection.
-- Actions : *Allow actions … only from verified creators and specified actions* si possible
-  (les actions utilisées sont épinglées par SHA et mises à jour par Dependabot).
+### 5A. Nouveau projet
+Dans CloudShell, une commande par clé (pense à toutes celles de `.env.example`) :
+```bash
+P=/__APP__/<env>
+aws ssm put-parameter --overwrite --type SecureString --name $P/APP_KEY --value="base64:$(openssl rand -base64 32)"
+aws ssm put-parameter --overwrite --type SecureString --name $P/APP_ENV --value=<env>
+aws ssm put-parameter --overwrite --type SecureString --name $P/APP_DEBUG --value=false
+aws ssm put-parameter --overwrite --type SecureString --name $P/APP_URL --value=https://<domaine>
+aws ssm put-parameter --overwrite --type SecureString --name $P/DB_PASSWORD --value="$(openssl rand -base64 24 | tr -d "/+=")"
+# … une ligne par clé restante
+```
 
-## 8. Premier déploiement et vérifications
+### 5B. Projet existant (reprendre son `.env` actuel)
+1. Sur ton poste : `scp <serveur>:<chemin>/.env ~/Downloads/app-<env>.env`
+2. CloudShell → *Upload file* → `app-<env>.env`, puis :
+   ```bash
+   grep -E '^[A-Z][A-Z0-9_]*=' app-<env>.env | while IFS='=' read -r k v; do v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"; [ -n "$v" ] || { echo "vide, ignoré: $k"; continue; }; aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/$k" --value="$v" >/dev/null && echo "ok $k"; done
+   ```
+3. Ajoute les valeurs qui étaient en dur dans l'**ancien compose** (`environment:` : `APP_ENV`, `APP_URL`…) :
+   ```bash
+   for kv in APP_ENV=<env> APP_DEBUG=false APP_URL=https://<domaine>; do aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/${kv%%=*}" --value="${kv#*=}" >/dev/null && echo "ok ${kv%%=*}"; done
+   ```
+4. Efface les copies : `shred -u app-<env>.env` (CloudShell) et `rm ~/Downloads/app-<env>.env` (poste).
 
-1. Merge sur `develop` → vérifier le job **deploy → staging** et `curl -fsS https://<staging>/up`.
-2. Tester le **Rollback** sur staging (workflow manuel), puis redéployer.
-3. Merge `develop` → `main` → approuver le déploiement production.
-4. Historique sur la machine : `/opt/__APP__/<env>/state/deployments.jsonl` (événements `deployment_event`).
+Vérification (noms seulement, jamais les valeurs) :
+```bash
+aws ssm get-parameters-by-path --path /__APP__/<env>/ --query 'Parameters[].Name' --output text | tr '\t' '\n'
+```
 
-## Mode SSH (secours, hors AWS)
+## 6. Préparer la machine — `bootstrap.sh` (2 min, en SSH sur le serveur)
 
-Pour une machine qui n'est pas sur AWS : `_release.yml` = variante SSH, `--mode ssh --registry ghcr`
-dans `bootstrap.sh` (crée l'utilisateur `__APP__-deploy`, clé seule, sudo limité à `__APP__-release`).
-Secrets d'environnement GitHub : `DEPLOY_SSH_HOST`, `DEPLOY_SSH_KEY`, `DEPLOY_SSH_FINGERPRINT`
-(**obligatoire**, `ssh-keyscan -t ed25519 <host> | ssh-keygen -lf -`), `ENV_FILE_B64`.
-Port 22 restreint au strict nécessaire, `PasswordAuthentication no`.
+Prérequis : `docker` (+ compose v2), `jq`, `aws` (snap OK), et le proxy (`nginx` ou `apache2`) :
+`for c in docker jq aws flock nginx apache2ctl; do printf '%-10s %s\n' $c "$(command -v $c || echo ABSENT)"; done`
+
+Quel proxy sert réellement le site ? `sudo ss -ltnp | grep -E ':(80|443) '` → passe `--proxy nginx` ou `--proxy apache`.
+
+Bootstrap depuis `develop`, **sans toucher** à un éventuel dossier de déploiement existant :
+```bash
+git clone -q --depth 1 --branch develop git@github.com:__GITHUB_REPO__.git /tmp/app-boot   # ou, depuis un checkout existant : git archive origin/develop deploy | tar -x -C /tmp/app-boot
+sudo /tmp/app-boot/deploy/bootstrap.sh --app __APP__ --env <env> --mode ssm --registry ecr \
+  --image-repo <RepositoryUri> --region __AWS_REGION__ --proxy <nginx|apache> \
+  --blue-port <port-blue> --green-port <port-green> [--compose-project <nom-actuel>]
+sudo __APP__-release --env <env> --action status      # attendu : active_slot=none
+rm -rf /tmp/app-boot
+```
+- **Ports** : deux ports libres (`sudo ss -ltn | grep -E ':<port>\b'` ne doit rien afficher). Sur une machine
+  partagée, ne réutilise jamais les ports d'une autre app.
+- **Projet existant (5B)** : `--compose-project` = le nom de projet compose actuel (par défaut le nom du
+  dossier où tournait `docker compose`). Sinon compose crée des volumes **vides** au lieu de rattacher les données.
+- En mode Nginx, le bootstrap déclare aussi l'upstream `__APP_ID___<env>` dans `/etc/nginx/conf.d/` (sans effet tant
+  qu'aucun vhost ne l'utilise).
+
+## 7. Premier déploiement
+
+Push/merge sur `develop` (staging) — ou *Actions → Deploy staging → Re-run all jobs*. Production : merge
+sur `main` puis **Review deployments → Approve** dans le run.
+
+Attendu dans le job *deploy* :
+```
+.env rendered from SSM (N keys, values not shown)
+migrations (one-off, pre-switch)…
+health check http://127.0.0.1:<port-blue>/up …
+✓ traffic on blue (:<port-blue>)
+```
+Vérification sur le serveur : `curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port-blue>/up` → `200`.
+
+## 8. Brancher le proxy sur le blue/green
+
+Une seule fois. Ensuite chaque déploiement réécrit `/etc/__APP__/<env>-upstream.conf` et recharge le proxy tout seul.
+
+### 8A. Nouveau projet — créer le vhost (Nginx)
+```bash
+sudo tee /etc/nginx/sites-available/__APP__-<env>.conf >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name <domaine>;
+    client_max_body_size 20m;
+    location / {
+        proxy_pass http://__APP_ID___<env>;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+sudo ln -s /etc/nginx/sites-available/__APP__-<env>.conf /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d <domaine> --redirect      # HTTPS (le DNS du domaine doit déjà pointer sur la machine)
+```
+Apache : vhost avec `ProxyPreserveHost On`, `RequestHeader set X-Forwarded-Proto "https"` et
+`Include /etc/__APP__/<env>-upstream.conf` (`a2enmod proxy proxy_http headers`), puis `certbot --apache`.
+
+### 8B. Projet existant — basculer les vhosts actuels
+1. Trouve **tous** les vhosts qui pointent vers l'ancien port (`sites-enabled` ne contient que des liens :
+   cherche dans `sites-available`, avec le port plutôt que le domaine) :
+   ```bash
+   sudo grep -rn '<ancien-port>' /etc/nginx/sites-available/ /etc/nginx/conf.d/
+   ```
+2. Bascule avec sauvegarde et **restauration automatique** si `nginx -t` échoue (liste les fichiers trouvés) :
+   ```bash
+   TS=$(date +%Y%m%d%H%M%S); F="/etc/nginx/sites-available/<fichier1>.conf /etc/nginx/sites-available/<fichier2>.conf"
+   for f in $F; do sudo cp "$f" "/root/$(basename "$f").bak.$TS"; done
+   sudo sed -i 's#proxy_pass http://127.0.0.1:<ancien-port>;#proxy_pass http://__APP_ID___<env>;#' $F
+   if sudo nginx -t; then sudo systemctl reload nginx && echo "✅ BASCULE OK"; else for f in $F; do sudo cp "/root/$(basename "$f").bak.$TS" "$f"; done; echo "❌ restauré"; fi
+   grep -n proxy_pass $F
+   ```
+   Ne touche pas aux `proxy_pass` d'autres services (ex. WebSocket/Reverb sur un autre port).
+3. Vérifie : `curl -fsS -o /dev/null -w '%{http_code}\n' https://<domaine>/up` → `200`.
+   Retour arrière : restaurer les `/root/*.bak.$TS`, `sudo systemctl reload nginx`.
+   Apache : remplace `ProxyPass`/`ProxyPassReverse` vers l'ancien port par `Include /etc/__APP__/<env>-upstream.conf`,
+   puis `sudo apache2ctl configtest && sudo systemctl reload apache2`.
+
+## 9. Tester le rollback
+
+Le rollback revient à la **release précédente** : il faut donc **deux** déploiements réussis.
+Après le second : *Actions → Rollback → Run workflow* → environnement `<env>`. Pour **staging**, choisis
+*Use workflow from : `develop`* (l'environnement staging n'accepte que `develop`). Le site doit revenir à la
+version d'avant (migrations **non** annulées : elles doivent rester rétro-compatibles). Puis redéploie la dernière.
+Historique sur la machine : `sudo __APP__-release --env <env> --action status`.
+
+## 10. Protections GitHub (recommandé)
+- Branches `main` et `develop` : PR obligatoire + check **CI** requis, pas de force-push.
+- *Settings → Code security* : Dependabot alerts + secret scanning / push protection.
+- Les actions sont épinglées par SHA ; Dependabot (`.github/dependabot.yml`) les met à jour chaque semaine.
+
+## 11. Nettoyage après migration (parcours B)
+- Anciens conteneurs qui ne servent plus (ex. ancien `app` + `web`) : `docker rm -f <conteneurs>`
+  (les données sont dans des **volumes**, pas dans les conteneurs).
+- Anciens secrets GitHub (clés SSH, `.env` base64…) : `gh secret list --repo __GITHUB_REPO__` puis
+  `gh secret delete <NOM> --repo __GITHUB_REPO__` — une fois que **plus aucun workflow, sur aucune branche**,
+  ne les référence.
+- Anciens workflows/scripts de déploiement : dans une PR dédiée, après un premier déploiement réussi.
+
+## Dépannage
+
+| Message | Cause | Solution |
+|---|---|---|
+| `Missing variable …` / `Pipeline not configured` | Variable GitHub absente | Étape 4 ; le message indique où la définir |
+| `AccessDeniedException … assumed-role/<rôle>/i-…` | Commande `aws` lancée **sur le serveur** | La relancer dans **CloudShell** |
+| `ResourceExistenceCheck` à la création de la stack shared | `CreateOidcProvider=true` alors que le fournisseur existe | Relancer avec `false` |
+| `no instance tagged Deploy-…=true is online` | Tag manquant, ou agent SSM hors ligne | Étape 3.3 et 3.4 |
+| `/usr/local/sbin/__APP__-release: not found` | Bootstrap pas encore fait | Étape 6 |
+| `aws: command not found` sur la machine | CLI absent | `sudo snap install aws-cli --classic`, puis relancer |
+| `rendered .env has no APP_KEY` | Secrets pas (ou mal) importés | Étape 5 (chemin `/__APP__/<env>/`) |
+| `contains a single quote or newline` | Valeur non représentable | La stocker en base64 et la décoder dans l'app |
+| `failed its health check` | La nouvelle version ne répond pas sur `/up` | Logs du conteneur dans le job ; l'ancienne version sert toujours |
+| `nginx -t failed — upstream restored` | Config Nginx invalide | Rien n'a basculé ; corriger le vhost (étape 8) |
+| `grep` ne trouve pas le vhost | `sites-enabled` = liens symboliques | Chercher dans `sites-available`, par port |
+| Image Trivy en échec | CVE HIGH/CRITICAL corrigeable | Mettre à jour l'image de base / les paquets ; exception motivée et datée dans `.trivyignore` |

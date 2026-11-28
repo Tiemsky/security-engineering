@@ -120,6 +120,24 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("no-new-privileges:true", app["security_opt"])
         self.assertTrue(any(v.endswith("/.env:ro") for v in app["volumes"]), ".env must be mounted read-only")
 
+    def test_setup_section_references_point_to_the_right_sections(self):
+        setup = (T / "deploy/SETUP.md").read_text()
+        heads = dict(re.findall(r"^## (\d+[A-Z]?)\. (.+)$", setup, re.M))
+        topics = {"2": "AWS", "3": "machine", "4": "GitHub", "8": "proxy"}   # what each cited section must be about
+        sources = list(WF.glob("_release.*.yml")) + [T / "deploy/bootstrap.sh"]
+        cited = {(p.name, n) for p in sources for n in re.findall(r"SETUP\.md §(\d+)", p.read_text())}
+        self.assertTrue(cited, "no SETUP.md § reference found")
+        for name, n in cited:
+            with self.subTest(source=name, section=n):
+                self.assertIn(n, heads, f"{name} cites §{n}, absent from SETUP.md")
+                if n in topics: self.assertIn(topics[n], heads[n])
+
+    def test_setup_guide_covers_both_paths_and_troubleshooting(self):
+        setup = (T / "deploy/SETUP.md").read_text()
+        for marker in ("### 5A. Nouveau projet", "### 5B. Projet existant", "### 8A.", "### 8B.", "## Dépannage", "CloudShell"):
+            self.assertIn(marker, setup)
+        self.assertNotRegex(setup, r"__APP___", "use __APP_ID__ for the Nginx upstream name (dashes are not valid there)")
+
     def test_scripts_are_strict_and_executable(self):
         for s in ("release.sh", "deploy.sh", "bootstrap.sh"):
             p = T / "deploy" / s; text = p.read_text()
