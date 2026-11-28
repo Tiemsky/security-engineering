@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# docker stub — records calls; behaviour switched by files in /work.
+echo "docker $*" >> /work/calls.log
+case "$1" in
+  login) cat > /dev/null; exit 0 ;;
+  logout|pull|rm) exit 0 ;;
+  image)
+    if [ "$2" = inspect ]; then grep -qxF "$3" /work/local_images 2>/dev/null; exit $?; fi
+    exit 0 ;;
+  create) echo "${2##*:}" > /work/created; echo cid-stub; exit 0 ;;
+  cp)   # docker cp cid:/release/. <dest>/
+    dest="$3"; cp -R /bundle/. "$dest"; sed 's/^release-//' /work/created > "$dest/BUNDLE_TAG"; exit 0 ;;
+  compose)
+    shift
+    while [ $# -gt 0 ]; do case "$1" in -p|-f|--env-file) shift 2;; *) break;; esac; done
+    case "$1" in
+      version|config|up|stop|logs|exec) exit 0 ;;
+      run) [ -f /work/fail_migrate ] && exit 1; exit 0 ;;
+    esac
+    exit 0 ;;
+esac
+exit 0

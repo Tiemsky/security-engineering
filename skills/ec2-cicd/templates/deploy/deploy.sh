@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# =============================================================================
+# deploy.sh — blue/green, zero-downtime switch for one app on one host.
+# Shipped INSIDE the release bundle (versioned with the app), executed as root
+# by /usr/local/sbin/<app>-release, never by hand. Same script for staging and
+# production: staging exercises the exact production deploy path.
+#
+#   stateful deps up → migrate (one-off, BEFORE the switch: migrations must be
+#   backward-compatible with the release still serving traffic) → start idle
+#   slot → health check → proxy configtest + graceful reload → stop old slot →
+#   post-deploy commands → recreate workers.
+#
+# Any failure before the proxy switch leaves the current slot serving traffic.
+# Inputs (exported by release.sh): APP ENV_NAME IMAGE IMAGE_TAG ENV_FILE STATE_DIR
+#   BLUE_PORT GREEN_PORT PROXY UPSTREAM_FILE MIGRATE COMPOSE_PROJECT
+# Project settings: deploy.env next to this file.
+# =============================================================================
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy.env
+. "$HERE/deploy.env"
+: "${APP:?}" "${IMAGE:?}" "${IMAGE_TAG:?}" "${ENV_FILE:?}" "${STATE_DIR:?}" "${BLUE_PORT:?}" "${GREEN_PORT:?}"
+: "${PROXY:?}" "${UPSTREAM_FILE:?}" "${MIGRATE:=false}" "${COMPOSE_PROJECT:?}"
+: "${HEALTH_PATH:=/up}" "${HEALTH_TIMEOUT:=120}" "${DRAIN_SECONDS:=10}" "${STATEFUL_SERVICES:=}" "${WORKER_SERVICES:=}"
+: "${MIGRATE_CMD=php artisan migrate --force}" "${MIGRATE_RUN_ARGS:=}"   # `=` not `:=`: MIGRATE_CMD="" is valid
+export IMAGE IMAGE_TAG ENV_FILE BLUE_PORT GREEN_PORT
+
+# --env-file: `${DB_PASSWORD}`-style interpolation in docker-compose.yml resolves from the
+# rendered .env (the bundle dir has none). Values are single-quoted, i.e. literal for compose.
+COMPOSE=(docker compose -p "$COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$HERE/docker-compose.yml")
+log()  { echo "[$(date -u '+%H:%M:%SZ')] → $*"; }
+warn() { echo "[$(date -u '+%H:%M:%SZ')] ⚠ $*"; }
+die()  { echo "[$(date -u '+%H:%M:%SZ')] ✗ $*" >&2; exit 1; }
+
+"${COMPOSE[@]}" config -q || die "docker-compose.yml is invalid for this release"
+
+if [ -n "$STATEFUL_SERVICES" ]; then
+  log "stateful services up: $STATEFUL_SERVICES"
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" up -d --wait $STATEFUL_SERVICES
+fi
+
+if [ "$MIGRATE" = true ]; then
+  log "migrations (one-off, pre-switch)…"
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" run --rm --no-deps $MIGRATE_RUN_ARGS app-blue $MIGRATE_CMD || die "migration failed — aborted, current release untouched"
+else
+  log "migrations skipped (MIGRATE=$MIGRATE)"
+fi
+
+ACTIVE="$(cat "$STATE_DIR/active_slot" 2>/dev/null || echo green)"   # first deploy lands on blue
+if [ "$ACTIVE" = blue ]; then IDLE=green; PORT=$GREEN_PORT; else IDLE=blue; PORT=$BLUE_PORT; fi
+IDLE_SVC="app-$IDLE"; OLD_SVC="app-$ACTIVE"
+
+log "starting $IDLE_SVC on 127.0.0.1:$PORT…"
+"${COMPOSE[@]}" up -d --force-recreate --no-deps "$IDLE_SVC"
+
+log "health check http://127.0.0.1:$PORT$HEALTH_PATH (${HEALTH_TIMEOUT}s)…"
+ok="" deadline=$(( $(date +%s) + HEALTH_TIMEOUT ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT$HEALTH_PATH"; then ok=1; break; fi
+  sleep 3
+done
+if [ -z "$ok" ]; then
+  "${COMPOSE[@]}" logs --no-color --tail 60 "$IDLE_SVC" || true
+  "${COMPOSE[@]}" stop "$IDLE_SVC" >/dev/null 2>&1 || true
+  die "$IDLE_SVC failed its health check — aborted, $OLD_SVC still serving traffic"
+fi
+
+log "switching $PROXY upstream → :$PORT ($IDLE)"
+backup="$(mktemp)"; cp -f "$UPSTREAM_FILE" "$backup" 2>/dev/null || : > "$backup"
+case "$PROXY" in
+  apache)
+    cat > "$UPSTREAM_FILE" <<EOF
+# Managed by deploy.sh ($APP/$ENV_NAME) — do not edit. Active slot: $IDLE
+ProxyPass        / http://127.0.0.1:$PORT/ retry=0
+ProxyPassReverse / http://127.0.0.1:$PORT/
+EOF
+    if apache2ctl configtest >/dev/null 2>&1; then apache2ctl -k graceful
+    else cp -f "$backup" "$UPSTREAM_FILE"; die "apache configtest failed — upstream restored, traffic NOT switched"; fi ;;
+  nginx)
+    cat > "$UPSTREAM_FILE" <<EOF
+# Managed by deploy.sh ($APP/$ENV_NAME) — do not edit. Active slot: $IDLE
+server 127.0.0.1:$PORT;
+EOF
+    if nginx -t >/dev/null 2>&1; then nginx -s reload
+    else cp -f "$backup" "$UPSTREAM_FILE"; die "nginx -t failed — upstream restored, traffic NOT switched"; fi ;;
+  *) die "PROXY must be apache|nginx";;
+esac
+rm -f "$backup"
+
+echo "$IDLE" > "$STATE_DIR/active_slot"
+cur="$(cat "$STATE_DIR/current_tag" 2>/dev/null || true)"
+if [ -n "$cur" ] && [ "$cur" != "$IMAGE_TAG" ]; then echo "$cur" > "$STATE_DIR/previous_tag"; fi
+echo "$IMAGE_TAG" > "$STATE_DIR/current_tag"
+log "✓ traffic on $IDLE (:$PORT)"
+
+sleep "$DRAIN_SECONDS"   # let in-flight requests on the old slot finish
+"${COMPOSE[@]}" stop "$OLD_SVC" >/dev/null 2>&1 || true
+
+if declare -p POST_DEPLOY >/dev/null 2>&1; then
+  for cmd in "${POST_DEPLOY[@]}"; do
+    log "post-deploy: $cmd"
+    # shellcheck disable=SC2086
+    "${COMPOSE[@]}" exec -T "$IDLE_SVC" $cmd || warn "post-deploy command failed (non-fatal): $cmd"
+  done
+fi
+
+if [ -n "$WORKER_SERVICES" ]; then
+  log "recreating workers: $WORKER_SERVICES"
+  # shellcheck disable=SC2086
+  "${COMPOSE[@]}" up -d --force-recreate --no-deps $WORKER_SERVICES
+fi
+
+docker image prune -f >/dev/null 2>&1 || true
+log "━━ done: $APP/$ENV_NAME $IMAGE_TAG on $IDLE ━━"

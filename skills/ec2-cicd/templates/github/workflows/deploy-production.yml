@@ -1,0 +1,33 @@
+name: Deploy production
+
+# push on main → CI → build/scan/push → WAIT for the "production" environment
+# reviewer → blue/green release. The image a reviewer approves is the one that
+# was scanned; nothing is rebuilt after approval.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      migrate:
+        description: "Run migrations before the switch (they must be backward-compatible)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    uses: ./.github/workflows/_release.yml
+    permissions:
+      contents: read
+      id-token: write      # SSM mode (OIDC)
+      packages: write      # SSH mode (GHCR)
+    secrets: inherit       # SSH mode only; the SSM mode uses no secret
+    with:
+      environment: production
+      migrate: ${{ github.event_name != 'workflow_dispatch' || inputs.migrate }}

@@ -1,0 +1,128 @@
+"""Static guarantees of skills/ec2-cicd/templates (no Docker needed)."""
+import json, re, unittest
+import yaml
+from common import ROOT
+
+T = ROOT / "skills/ec2-cicd/templates"
+WF = T / "github/workflows"
+
+class _CfnLoader(yaml.SafeLoader):   # accept !Sub/!Ref/!GetAtt/!ImportValue… as plain data
+    pass
+_CfnLoader.add_multi_constructor("!", lambda loader, suffix, node:
+    loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+    else loader.construct_sequence(node) if isinstance(node, yaml.SequenceNode) else loader.construct_mapping(node))
+
+def workflows():
+    return {p.name: p.read_text() for p in sorted(WF.glob("*.yml"))}
+
+class TemplateTests(unittest.TestCase):
+    def test_expected_files_exist(self):
+        for rel in ["github/workflows/ci.yml", "github/workflows/_release.ssm.yml", "github/workflows/_release.ssh.yml",
+                    "github/workflows/deploy-staging.yml", "github/workflows/deploy-production.yml", "github/workflows/rollback.yml",
+                    "github/dependabot.yml", "deploy/release.sh", "deploy/deploy.sh", "deploy/deploy.env", "deploy/bootstrap.sh",
+                    "deploy/docker-compose.yml", "deploy/Dockerfile.release", "deploy/SETUP.md",
+                    "aws/app-shared.cfn.yml", "aws/app-env.cfn.yml"]:
+            self.assertTrue((T / rel).is_file(), rel)
+
+    def test_every_action_is_pinned_by_full_sha_with_version_comment(self):
+        for name, text in workflows().items():
+            for ref in re.findall(r"uses:\s*([^\s#]+)", text):
+                if ref.startswith("./"): continue
+                with self.subTest(workflow=name, ref=ref):
+                    self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+            for line in re.findall(r"uses:\s*[\w.-]+/[\w.-]+@[0-9a-f]{40}.*", text):
+                self.assertRegex(line, r"# v?\d+\.\d+", f"{name}: missing version comment: {line}")
+
+    def test_scanner_images_pinned_by_digest(self):
+        for name, text in workflows().items():
+            for img in re.findall(r"((?:aquasec/trivy|zricethezav/gitleaks)[^\s\"]*)", text):
+                with self.subTest(workflow=name, image=img):
+                    self.assertRegex(img, r":[\w.]+@sha256:[0-9a-f]{64}$")
+
+    def test_no_compromised_or_unpinned_scanner_action(self):   # trivy-action tags were hijacked in 2026: run the pinned image instead
+        for name, text in workflows().items():
+            self.assertNotIn("aquasecurity/trivy-action", text, name)
+            self.assertNotIn("gitleaks/gitleaks-action", text, name)
+
+    def test_least_privilege_and_no_dangerous_triggers(self):
+        for name, text in workflows().items():
+            with self.subTest(workflow=name):
+                doc = yaml.safe_load(text)
+                self.assertIn("permissions", doc, "top-level permissions must be explicit")
+                self.assertNotIn("write-all", text); self.assertNotIn("pull_request_target", text)
+                on = doc.get(True, doc.get("on"))   # PyYAML reads the `on:` key as boolean True
+                if isinstance(on, dict) and "push" in on:
+                    self.assertTrue(set(on["push"]["branches"]) <= {"main", "develop"}, name)
+                for job in (doc.get("jobs") or {}).values():
+                    for step in job.get("steps", []):
+                        if "actions/checkout" in step.get("uses", ""):
+                            self.assertIs(step.get("with", {}).get("persist-credentials"), False, f"{name}: checkout must not persist the token")
+
+    def test_deploy_jobs_are_environment_gated_and_serialized(self):
+        for v in ("ssm", "ssh"):
+            deploy = yaml.safe_load((WF / f"_release.{v}.yml").read_text())["jobs"]["deploy"]
+            self.assertEqual(deploy["environment"], "${{ inputs.environment }}")
+            self.assertIs(deploy["concurrency"]["cancel-in-progress"], False)
+
+    def test_production_runs_ci_first(self):
+        for f in ("deploy-production.yml", "deploy-staging.yml"):
+            jobs = yaml.safe_load((WF / f).read_text())["jobs"]
+            self.assertEqual(jobs["ci"]["uses"], "./.github/workflows/ci.yml"); self.assertEqual(jobs["release"]["needs"], "ci")
+
+    def test_ssm_mode_uses_oidc_and_no_ssh_or_secrets(self):
+        text = (WF / "_release.ssm.yml").read_text()
+        self.assertIn("id-token: write", text); self.assertIn("configure-aws-credentials", text)
+        self.assertNotIn("appleboy/", text)
+        self.assertNotRegex(text, r"secrets\.(?!GITHUB_TOKEN)")
+        self.assertNotIn("aws-access-key-id", text)
+
+    def test_ssh_fallback_requires_host_fingerprint(self):
+        text = (WF / "_release.ssh.yml").read_text()
+        self.assertIn("fingerprint: ${{ secrets.DEPLOY_SSH_FINGERPRINT }}", text)
+        self.assertIn("MITM protection is mandatory", text)
+        self.assertIn("sudo -n", text)
+
+    def test_cfn_deploy_role_trusts_only_the_github_environment(self):
+        env = yaml.load((T / "aws/app-env.cfn.yml").read_text(), Loader=_CfnLoader)["Resources"]
+        cond = env["DeployRole"]["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Condition"]
+        self.assertEqual(list(cond), ["StringEquals"])   # no StringLike wildcard
+        self.assertEqual(cond["StringEquals"]["token.actions.githubusercontent.com:sub"], "repo:${GitHubRepo}:environment:${Environment}")
+        stmts = {s.get("Sid"): s for s in env["DeployRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]}
+        self.assertIn("document/${AppName}-${Environment}-release", stmts["RunOnlyTheReleaseDocument"]["Resource"])
+        self.assertNotIn("OnlyOnInstancesTaggedForThisAppEnv", stmts, "instance statement must live in DeployTargetPolicy (dynamic key)")
+        target = json.loads(env["DeployTargetPolicy"]["Properties"]["PolicyDocument"])["Statement"][0]   # !Sub JSON string
+        self.assertEqual(target["Action"], "ssm:SendCommand"); self.assertTrue(target["Resource"].endswith(":instance/*"))
+        self.assertEqual(target["Condition"], {"StringEquals": {"ssm:resourceTag/Deploy-${AppName}-${Environment}": "true"}})
+        wf = (WF / "_release.ssm.yml").read_text()
+        self.assertIn('--targets "Key=tag:Deploy-$APP-$ENVIRONMENT,Values=true"', wf)   # workflow and IAM target the same tag
+
+    def test_cfn_ssm_document_parameters_are_constrained(self):
+        p = yaml.load((T / "aws/app-env.cfn.yml").read_text(), Loader=_CfnLoader)["Resources"]["ReleaseDocument"]["Properties"]["Content"]["parameters"]
+        self.assertEqual(p["Action"]["allowedValues"], ["deploy", "rollback", "status"])
+        self.assertEqual(p["ImageTag"]["allowedPattern"], "^([0-9a-f]{40})?$")
+        self.assertEqual(p["Migrate"]["allowedValues"], ["true", "false"])
+        self.assertIn("allowedPattern", p["Actor"])
+
+    def test_cfn_build_role_and_registry(self):
+        sh = yaml.load((T / "aws/app-shared.cfn.yml").read_text(), Loader=_CfnLoader)["Resources"]
+        self.assertEqual(sh["Repository"]["Properties"]["ImageTagMutability"], "IMMUTABLE")
+        self.assertTrue(sh["Repository"]["Properties"]["ImageScanningConfiguration"]["ScanOnPush"])
+        subs = sh["BuildRole"]["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Condition"]["StringEquals"]["token.actions.githubusercontent.com:sub"]
+        self.assertEqual(sorted(subs), ["repo:${GitHubRepo}:ref:refs/heads/develop", "repo:${GitHubRepo}:ref:refs/heads/main"])
+
+    def test_bundle_and_compose_hygiene(self):
+        env = (T / "deploy/deploy.env").read_text()
+        self.assertNotRegex(env, r"(?im)^\s*[A-Z_]*(PASSWORD|SECRET|TOKEN|APP_KEY)\s*=")
+        compose = yaml.safe_load((T / "deploy/docker-compose.yml").read_text())
+        for slot in ("app-blue", "app-green"):
+            self.assertTrue(all(p.startswith("127.0.0.1:") for p in compose["services"][slot]["ports"]), "slots must bind loopback only")
+        app = compose["x-app"]
+        self.assertIn("no-new-privileges:true", app["security_opt"])
+        self.assertTrue(any(v.endswith("/.env:ro") for v in app["volumes"]), ".env must be mounted read-only")
+
+    def test_scripts_are_strict_and_executable(self):
+        for s in ("release.sh", "deploy.sh", "bootstrap.sh"):
+            p = T / "deploy" / s; text = p.read_text()
+            with self.subTest(script=s):
+                self.assertTrue(text.startswith("#!/usr/bin/env bash")); self.assertIn("set -euo pipefail", text)
+                self.assertTrue(p.stat().st_mode & 0o111, f"{s} must be executable in git")

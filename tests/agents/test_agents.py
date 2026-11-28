@@ -7,8 +7,9 @@ VERIFIED_AG_READ_TOOLS = {"view_file", "grep_search", "run_command"}
 AG_CATALOG = set(json.loads((ROOT / "tests/fixtures/antigravity-tool-catalog.json").read_text())["tools"])   # real agy 1.3.4 session catalog
 
 class AgentTests(unittest.TestCase):
-    def test_five_agents_and_specs_exist(self):
-        self.assertEqual(set(M), {"security-architect", "security-implementer", "security-auditor", "security-reviewer", "security-orchestrator"})
+    def test_agents_and_specs_exist(self):
+        self.assertEqual(set(M), {"security-architect", "security-implementer", "security-auditor", "security-reviewer", "security-orchestrator",
+                                  "cicd-engineer"})
         for n, c in M.items(): self.assertEqual(frontmatter(ROOT / "agents" / c.get("source", f"{n}.md"))[0]["name"], n)
 
     def test_generated_adapters_are_up_to_date(self):
@@ -52,9 +53,14 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(set(ag["tools"]) <= AG_CATALOG, f"{n}: unknown tools {set(ag['tools']) - AG_CATALOG}")
         self.assertIn("invoke_subagent", frontmatter(ROOT / "adapters/antigravity/agents/security-orchestrator.md")[0]["tools"])
 
-    def test_only_implementer_can_write_and_it_asks_first(self):
-        w = [n for n, c in M.items() if c["access"] == "write"]; self.assertEqual(w, ["security-implementer"])
-        self.assertEqual(frontmatter(ROOT / "adapters/opencode/agents/security-implementer.md")[0]["permission"]["edit"], "ask")
+    def test_only_allowlisted_agents_can_write_and_they_ask_first(self):
+        # Writers are an explicit allowlist (adding one is a reviewed change to this test), and each must ask before editing.
+        w = sorted(n for n, c in M.items() if c["access"] == "write"); self.assertEqual(w, ["cicd-engineer", "security-implementer"])
+        for n in w:
+            with self.subTest(agent=n):
+                self.assertEqual(frontmatter(ROOT / f"adapters/opencode/agents/{n}.md")[0]["permission"]["edit"], "ask")
+                self.assertEqual(frontmatter(ROOT / f"adapters/claude-code/agents/{n}.md")[0]["permissionMode"], "default")
+                self.assertEqual(frontmatter(ROOT / f"adapters/antigravity/agents/{n}.md")[0]["commandExecutionPolicy"], "sandbox")
 
     def test_native_format_requirements(self):
         for n, c in M.items():

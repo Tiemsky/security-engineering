@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CI/CD shared resources for one application: ECR repository (immutable tags,
+  scan on push) and the GitHub OIDC build role that may only push to it.
+  One stack per application. Deploy:
+    aws cloudformation deploy --stack-name <app>-cicd-shared --template-file app-shared.cfn.yml \
+      --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AppName=<app> GitHubRepo=<owner>/<repo>
+
+Parameters:
+  AppName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{1,40}$"
+  GitHubRepo:
+    Type: String
+    Description: owner/repo (case as shown by GitHub)
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+  CreateOidcProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: "true only for the FIRST stack in the AWS account (one GitHub OIDC provider per account)"
+  ImagesToKeep:
+    Type: Number
+    Default: 60
+    Description: Tagged images kept in ECR (app + release bundles); rollback needs the previous ones.
+
+Conditions:
+  MakeOidc: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeOidc
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      # Not used for validation by IAM for GitHub (trusted root CAs), kept for older API callers.
+      ThumbprintList: [6938fd4d98bab03faadb97b34396831e3780aea1]
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref AppName
+      ImageTagMutability: IMMUTABLE          # a SHA tag can never be overwritten
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EncryptionConfiguration: { EncryptionType: AES256 }
+      LifecyclePolicy:
+        LifecyclePolicyText: !Sub |
+          {"rules":[
+            {"rulePriority":1,"description":"drop untagged after 7 days","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":7},"action":{"type":"expire"}},
+            {"rulePriority":2,"description":"keep the last ${ImagesToKeep} tagged","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":${ImagesToKeep}},"action":{"type":"expire"}}
+          ]}
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppName}-gh-build"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Only pushes to the deploy branches of THIS repo may build/push images.
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubRepo}:ref:refs/heads/main"
+                  - !Sub "repo:${GitHubRepo}:ref:refs/heads/develop"
+      Policies:
+        - PolicyName: ecr-push
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt Repository.Arn
+
+Outputs:
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+    Description: GitHub repository variable ECR_REPOSITORY
+  RepositoryArn:
+    Value: !GetAtt Repository.Arn
+    Export: { Name: !Sub "${AppName}-ecr-arn" }
+  BuildRoleArn:
+    Value: !GetAtt BuildRole.Arn
+    Description: GitHub repository variable AWS_BUILD_ROLE_ARN

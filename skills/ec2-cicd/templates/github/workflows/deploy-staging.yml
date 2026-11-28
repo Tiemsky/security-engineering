@@ -1,0 +1,25 @@
+name: Deploy staging
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    uses: ./.github/workflows/_release.yml
+    permissions:
+      contents: read
+      id-token: write      # SSM mode (OIDC)
+      packages: write      # SSH mode (GHCR)
+    secrets: inherit       # SSH mode only; the SSM mode uses no secret
+    with:
+      environment: staging
+      migrate: true

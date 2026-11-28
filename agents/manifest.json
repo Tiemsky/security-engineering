@@ -92,6 +92,55 @@
         "subagent": true
       }
     },
+    "cicd-engineer": {
+      "access": "write",
+      "skills": [
+        "ec2-cicd",
+        "devsecops"
+      ],
+      "claude": {
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob",
+          "Edit",
+          "Write",
+          "Bash"
+        ],
+        "model": "inherit",
+        "permissionMode": "default"
+      },
+      "opencode": {
+        "mode": "subagent",
+        "permission": {
+          "*": "deny",
+          "read": "allow",
+          "grep": "allow",
+          "glob": "allow",
+          "list": "allow",
+          "skill": "allow",
+          "edit": "ask",
+          "bash": {
+            "*": "ask",
+            "git status*": "allow",
+            "git diff*": "allow",
+            "git log*": "allow"
+          }
+        }
+      },
+      "antigravity": {
+        "tools": [
+          "view_file",
+          "grep_search",
+          "run_command",
+          "write_to_file",
+          "replace_file_content"
+        ],
+        "commandExecutionPolicy": "sandbox",
+        "mainAgent": false,
+        "subagent": true
+      }
+    },
     "security-auditor": {
       "access": "read-only",
       "skills": [

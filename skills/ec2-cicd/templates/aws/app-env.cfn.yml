@@ -1,0 +1,144 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CI/CD resources for one application ENVIRONMENT (staging or production):
+  - SSM document "<app>-<env>-release": the ONLY command the pipeline can run on
+    the host, with validated parameters (no arbitrary shell);
+  - GitHub OIDC deploy role, assumable only by jobs running in the matching
+    GitHub environment (so production approvals gate AWS access);
+  - instance policy: read /<app>/<env>/* parameters and pull from ECR.
+  Requires the <app>-cicd-shared stack. Deploy:
+    aws cloudformation deploy --stack-name <app>-cicd-<env> --template-file app-env.cfn.yml \
+      --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AppName=<app> Environment=<env> \
+      GitHubRepo=<owner>/<repo> InstanceRoleName=<ec2-instance-role>
+
+Parameters:
+  AppName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9-]{1,40}$"
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+  GitHubRepo:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+  InstanceRoleName:
+    Type: String
+    Description: Existing IAM role of the EC2 instance profile (must also have AmazonSSMManagedInstanceCore)
+
+Resources:
+  ReleaseDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: !Sub "${AppName}-${Environment}-release"
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: "2.2"
+        description: !Sub "Run /usr/local/sbin/${AppName}-release for ${Environment} (deploy | rollback | status)."
+        parameters:
+          Action:
+            type: String
+            allowedValues: [deploy, rollback, status]
+          ImageTag:
+            type: String
+            default: ""
+            allowedPattern: "^([0-9a-f]{40})?$"
+          Migrate:
+            type: String
+            default: "false"
+            allowedValues: ["true", "false"]
+          Actor:
+            type: String
+            default: ci
+            allowedPattern: "^[A-Za-z0-9._-]{1,64}$"
+        mainSteps:
+          - action: aws:runShellScript
+            name: release
+            inputs:
+              timeoutSeconds: "900"
+              runCommand:
+                - !Sub "/usr/local/sbin/${AppName}-release --env ${Environment} --action {{Action}} --tag '{{ImageTag}}' --migrate {{Migrate}} --actor {{Actor}}"
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppName}-gh-deploy-${Environment}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Only a job declared with `environment: <env>` in THIS repo gets this role.
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:${Environment}"
+      Policies:
+        - PolicyName: ssm-release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RunOnlyTheReleaseDocument
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${AppName}-${Environment}-release"
+              - Sid: FollowCommands
+                Effect: Allow
+                Action:
+                  - ssm:ListCommands
+                  - ssm:ListCommandInvocations
+                  - ssm:GetCommandInvocation
+                Resource: "*"
+
+  # One tag KEY per app+env (value "true"), so a shared host can carry several
+  # apps and both environments. CloudFormation cannot substitute inside a map
+  # KEY, hence this statement is a JSON string rendered by !Sub.
+  DeployTargetPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ssm-release-targets
+      Roles: [!Ref DeployRole]
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Sid": "OnlyOnInstancesTaggedForThisAppEnv",
+            "Effect": "Allow",
+            "Action": "ssm:SendCommand",
+            "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*",
+            "Condition": { "StringEquals": { "ssm:resourceTag/Deploy-${AppName}-${Environment}": "true" } }
+          }]
+        }
+
+  InstancePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${AppName}-${Environment}-instance"
+      Roles: [!Ref InstanceRoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadThisAppEnvSecrets
+            Effect: Allow
+            Action: ssm:GetParametersByPath
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AppName}/${Environment}"
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AppName}/${Environment}/*"
+          - Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Sid: PullThisAppImages
+            Effect: Allow
+            Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+            Resource: !ImportValue
+              Fn::Sub: "${AppName}-ecr-arn"
+
+Outputs:
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
+    Description: GitHub ENVIRONMENT variable AWS_DEPLOY_ROLE_ARN (set in the matching environment)
+  ReleaseDocumentName:
+    Value: !Ref ReleaseDocument

@@ -7,7 +7,7 @@ import yaml
 DOCS = ["USER-GUIDE.md", "COMMAND-REFERENCE.md", "OWASP-COVERAGE.md", "EXAMPLES.md", "PILOT-PROTOCOL.md", "ACTIVE-TESTING.md"]
 COVERAGE = {"IMPLEMENTED_AND_TESTED", "IMPLEMENTED_NOT_VERIFIED", "GUIDANCE_ONLY", "PARTIAL", "MISSING", "NOT_APPLICABLE"}
 CMD_LABELS = {"EXECUTED", "TESTED", "DOCUMENTED", "NOT-VERIFIED"}
-AGENTS = {"security-orchestrator", "security-architect", "security-auditor", "security-implementer", "security-reviewer"}
+AGENTS = {"security-orchestrator", "security-architect", "security-auditor", "security-implementer", "security-reviewer", "cicd-engineer"}
 TOP = ("skills/", "agents/", "adapters/", "adapters-runtime/", "core/", "contracts/", "policies/", "scripts/", "tests/", "docs/", ".github/")
 ALLOWED_MISSING = {"policies/compiled"}          # default OUTPUT dir of compile-policies.py, created on demand
 SLASH_OK = {"/agents"}                          # the only slash command mentioned (DOCUMENTED, not run)

@@ -26,6 +26,8 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: SE_REQUIRE_DOCKER=1 PYTHONPATH=tests/lib python3 -m unittest tests.integration.test_runtime -v
         working-directory: .
+      - name: ec2-cicd host scripts, executed with stubbed docker/aws/proxy
+        run: SE_REQUIRE_DOCKER=1 PYTHONPATH=tests/lib python3 -m unittest tests.ec2_cicd.test_release_scripts -v
   dependency-security:
     runs-on: ubuntu-24.04
     steps:
