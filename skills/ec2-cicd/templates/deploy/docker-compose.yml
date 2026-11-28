@@ -1,0 +1,56 @@
+# docker-compose.yml — runtime topology for staging AND production (same file).
+# Shipped in the release bundle; driven only by deploy.sh (never `up` by hand).
+# Variables come from release.sh: IMAGE IMAGE_TAG ENV_FILE BLUE_PORT GREEN_PORT.
+# Environment-specific values (APP_URL, DB host…) live in SSM / the host .env,
+# not here — one topology, two environments.
+#
+# Adapt with the agent:
+#   - __CONTAINER_PORT__ : port the image listens on (nginx+php-fpm image: 80; octane: 8000)
+#   - storage volume path, stateful services (remove them when using RDS/ElastiCache)
+#   - EXISTING PRODUCTION: keep the current volume/network/project names, or
+#     compose creates new EMPTY volumes (set COMPOSE_PROJECT in /etc/<app>/<env>.conf).
+
+x-app: &app
+  image: ${IMAGE}:${IMAGE_TAG}
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    - ${ENV_FILE}:/var/www/html/.env:ro
+    - storage:/var/www/html/storage
+  networks: [backend]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  # Blue/green slots: bound to loopback only, reached through the host proxy.
+  app-blue:
+    <<: *app
+    ports: ["127.0.0.1:${BLUE_PORT}:__CONTAINER_PORT__"]
+  app-green:
+    <<: *app
+    ports: ["127.0.0.1:${GREEN_PORT}:__CONTAINER_PORT__"]
+
+  worker:
+    <<: *app
+    command: ["php", "artisan", "queue:work", "--sleep=3", "--tries=3", "--max-time=3600"]
+  scheduler:
+    <<: *app
+    command: ["php", "artisan", "schedule:work"]
+
+  # Remove when the database is RDS (recommended for production).
+  # postgres:
+  #   image: postgres:16-alpine
+  #   restart: unless-stopped
+  #   env_file: ["${ENV_FILE}"]   # POSTGRES_* keys (single-quoted values are literal for compose)
+  #   volumes: [pgdata:/var/lib/postgresql/data]
+  #   networks: [backend]
+  #   healthcheck: { test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER"], interval: 5s, retries: 20 }
+
+volumes:
+  storage:
+  # pgdata:
+
+networks:
+  backend:

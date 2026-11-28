@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# aws stub — ECR token and SSM parameters from /work/ssm.json. Never prints the args' values.
+echo "aws $1 $2" >> /work/calls.log
+case "$1 $2" in
+  "ecr get-login-password") echo "stub-ecr-token" ;;
+  "ssm get-parameters-by-path") cat /work/ssm.json ;;
+  *) exit 1 ;;
+esac

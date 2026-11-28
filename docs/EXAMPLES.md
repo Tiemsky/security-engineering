@@ -197,4 +197,4 @@ Produce the assessment matrix (PASS requires evidence; otherwise NOT_TESTED with
 | verify someone else's work | `security-reviewer` (new session) | 8, 9 |
 | know what environment this is and what may be tested | `security-orchestrator` (stage 0) | 10 |
 | assess a deployed staging / production system | orchestrator + you running the active tests | 11, 12 |
-| run the whole chain | `security-orchestrator` | any; delegation reliability differs by tool ([USER-GUIDE.md §4](USER-GUIDE.md#4-the-five-agents)) |
+| run the whole chain | `security-orchestrator` | any; delegation reliability differs by tool ([USER-GUIDE.md §4](USER-GUIDE.md#4-the-agents)) |

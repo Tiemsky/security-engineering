@@ -1,0 +1,6 @@
+# Release bundle: the deploy files of THIS commit, shipped next to the app image
+# as <repo>:release-<sha>. Never run — release.sh only `docker create` + `docker cp`.
+# Build context is deploy/ (so a root .dockerignore excluding deploy/ is fine).
+#   docker build -f deploy/Dockerfile.release -t <repo>:release-<sha> deploy/
+FROM scratch
+COPY deploy.sh deploy.env docker-compose.yml /release/

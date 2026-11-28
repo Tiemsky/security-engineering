@@ -1,0 +1,105 @@
+name: CI
+
+# Runs on every PR, and as the FIRST job of every deploy (workflow_call): a commit
+# that fails here never reaches a host. No standalone `push:` trigger — the deploy
+# workflows already run it on develop/main.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Pint, Larastan, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      # Same engine/major as production. MySQL variant: image mysql:8.4, port 3306,
+      # health-cmd "mysqladmin ping -h 127.0.0.1", DB_CONNECTION=mysql.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: app_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U app -d app_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+      DB_DATABASE: app_test
+      DB_USERNAME: app
+      DB_PASSWORD: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "__PHP_VERSION__"
+          # Same extensions as the production image (read them from the Dockerfile).
+          extensions: __PHP_EXTENSIONS__
+          coverage: none
+          tools: composer:v2
+
+      - uses: ramsey/composer-install@65e4f84970763564f46a70b8a54b90d033b3bdda # 4.0.0
+        with:
+          composer-options: "--no-interaction --prefer-dist --no-progress"
+
+      - name: Environment file
+        run: cp .env.example .env && php artisan key:generate
+
+      - name: Code style (Pint)
+        run: vendor/bin/pint --test
+
+      - name: Static analysis (Larastan)
+        run: |
+          if [ -x vendor/bin/phpstan ]; then
+            vendor/bin/phpstan analyse --no-progress --memory-limit=1G
+          else
+            echo "::warning::Larastan not installed — composer require --dev larastan/larastan"
+          fi
+
+      - name: Tests
+        run: php artisan test
+
+  security:
+    name: Dependency audit + secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "__PHP_VERSION__"
+          coverage: none
+          tools: composer:v2
+
+      # Fails on any known advisory in composer.lock (abandoned packages are reported, not fatal).
+      - name: composer audit
+        run: composer audit --locked --no-interaction --abandoned=report
+
+      - name: npm audit (production deps, high+)
+        run: |
+          if [ -f package-lock.json ]; then npm audit --omit=dev --audit-level=high
+          else echo "no package-lock.json — skipped"; fi
+
+      # Reviewed false positives go in .gitleaksignore (fingerprints), never by disabling the step.
+      - name: Secret scan (gitleaks)
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro"
+          zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          dir /repo --redact --no-banner --exit-code 1

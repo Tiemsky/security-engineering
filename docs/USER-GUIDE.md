@@ -36,7 +36,7 @@ scripts/install.sh --mode global --dry-run
 scripts/install.sh --mode global --tools claude,opencode,antigravity   # or omit --tools to auto-detect
 scripts/validate-installation.sh --mode global
 ```
-Installs the 13 skills and 5 agents into each tool's user directory (`~/.claude`, `~/.config/opencode`, `~/.gemini/config`) plus `~/.security-engineering/shared` and a manifest. Existing files that differ are reported as conflicts (exit 3) and left untouched unless you pass `--force`, which backs them up first (`*.bak.<UTC>`). Permission/settings files are never modified. Details: [installation.md](installation.md).
+Installs the 14 skills and 6 agents into each tool's user directory (`~/.claude`, `~/.config/opencode`, `~/.gemini/config`) plus `~/.security-engineering/shared` and a manifest. Existing files that differ are reported as conflicts (exit 3) and left untouched unless you pass `--force`, which backs them up first (`*.bak.<UTC>`). Permission/settings files are never modified. Details: [installation.md](installation.md).
 
 Antigravity caveat: only a small targeted set goes into `~/.gemini/config/skills`. Back up `~/.gemini/config` before the first global install on a machine you rely on.
 
@@ -68,7 +68,7 @@ After installing, fill in `.security-engineering/config.yaml`: `framework`, `aut
 
 A repeatable version of these checks is in `tests/smoke/{claude,opencode,antigravity}.sh` (they use model quota; see [COMMAND-REFERENCE.md](COMMAND-REFERENCE.md)).
 
-## 4. The five agents
+## 4. The agents
 
 Real names (use exactly these). Permissions below come from `agents/manifest.json` and the generated native files; "enforced by" tells you whether the tool or only the prompt holds the line.
 
@@ -79,6 +79,7 @@ Real names (use exactly these). Permissions below come from `agents/manifest.jso
 | `security-implementer` | implement an **approved** plan, with tests | `auth-hardening`, `api-security`, `rate-limiting`, `request-observability`, `bot-detection`, `audit-trail`, `devsecops` | yes | Claude: write needs approval (default mode) — EXECUTED; OpenCode: `edit: ask`; Antigravity: **no confirmation if your global `permission_mode` is `always-proceed`** |
 | `security-reviewer` | independent validation in a fresh context | `environment-assessment`, `security-validation` | no source edits | Claude: has `Bash` (to run tests) → read-only by instruction + approval prompt only (L1); OpenCode: edit deny, bash ask; Antigravity: `run_command` in sandbox policy |
 | `security-orchestrator` | sequences the others; **stage 0 = environment and scope** | `environment-assessment`, `security-audit`, `security-validation` | no | delegates; Claude: `Agent` tool (delegation **not verified**); OpenCode: `task`; Antigravity: `invoke_subagent` (EXECUTED) |
+| `cicd-engineer` | sets up / audits a project's CI/CD to the EC2 standard, on a branch, never touching hosts or cloud accounts | `ec2-cicd`, `devsecops` | yes (CI/deploy files) | same permissions as the implementer (Claude default mode, OpenCode `edit: ask`, Antigravity sandbox) — prompt-level limits NOT-VERIFIED in a real session |
 
 `incident-response` is not assigned to any agent. Ask for it from the main session (name the skill in your prompt).
 

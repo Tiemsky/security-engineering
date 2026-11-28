@@ -1,0 +1,137 @@
+name: Release (SSM)
+
+# Reusable: build → scan → push (once per commit) → deploy through AWS SSM.
+# No SSH, no inbound port, no long-lived AWS key: GitHub OIDC → short-lived role.
+#
+# Repository variables : APP_NAME, AWS_REGION, ECR_REPOSITORY, AWS_BUILD_ROLE_ARN
+# Environment variables: AWS_DEPLOY_ROLE_ARN   (in "staging" and "production")
+# No GitHub secrets are needed in this mode.
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }     # staging | production
+      action: { type: string, default: deploy }          # deploy | rollback
+      migrate: { type: boolean, default: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    if: inputs.action == 'deploy'
+    name: Build, scan, push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      REPO: ${{ vars.ECR_REPOSITORY }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          role-session-name: gh-build-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Registry login + already-built check
+        id: check
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+          name="${REPO#*/}"
+          if aws ecr describe-images --repository-name "$name" --image-ids imageTag="$SHA" >/dev/null 2>&1 \
+          && aws ecr describe-images --repository-name "$name" --image-ids imageTag="release-$SHA" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"; echo "image $SHA already in ECR (immutable) — reusing it"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.check.outputs.exists == 'false'
+
+      - name: Build image
+        if: steps.check.outputs.exists == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: __DOCKERFILE__
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ env.REPO }}:${{ env.SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Fail on fixable HIGH/CRITICAL OS + library CVEs. Reviewed exceptions: .trivyignore (with expiry comment).
+      - name: Image scan (Trivy)
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          ignore=""; [ -f .trivyignore ] && ignore="--ignorefile /src/.trivyignore"
+          # shellcheck disable=SC2086
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/src:ro" \
+            aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress $ignore "$REPO:$SHA"
+
+      - name: Build release bundle + push both
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          docker build -f deploy/Dockerfile.release -t "$REPO:release-$SHA" deploy/
+          docker push "$REPO:$SHA"
+          docker push "$REPO:release-$SHA"
+
+  deploy:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    name: ${{ inputs.action }} → ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # The environment gates AWS access: the deploy role trusts only
+    # repo:<owner>/<repo>:environment:<env>, and "production" requires a reviewer.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: release-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: gh-deploy-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Run the release document on the tagged instances
+        env:
+          APP: ${{ vars.APP_NAME }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          MIGRATE: ${{ inputs.migrate }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag=""; [ "$ACTION" = deploy ] && tag="$SHA"
+          actor="$(printf '%s' "$GITHUB_ACTOR" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-64)"
+          params="$(jq -nc --arg a "$ACTION" --arg t "$tag" --arg m "$MIGRATE" --arg u "$actor" \
+                    '{Action:[$a],ImageTag:[$t],Migrate:[$m],Actor:[$u]}')"
+          cmd="$(aws ssm send-command \
+                  --document-name "$APP-$ENVIRONMENT-release" \
+                  --targets "Key=tag:Deploy-$APP-$ENVIRONMENT,Values=true" \
+                  --parameters "$params" \
+                  --max-concurrency 1 --max-errors 0 --timeout-seconds 900 \
+                  --cloud-watch-output-config CloudWatchOutputEnabled=true \
+                  --comment "$GITHUB_REPOSITORY run $GITHUB_RUN_ID" \
+                  --query Command.CommandId --output text)"
+          echo "SSM command $cmd"
+          status=Pending
+          for _ in $(seq 1 180); do
+            sleep 5
+            read -r status count < <(aws ssm list-commands --command-id "$cmd" \
+              --query 'Commands[0].[Status,TargetCount]' --output text)
+            case "$status" in Success|Failed|Cancelled|TimedOut) break;; esac
+          done
+          aws ssm list-command-invocations --command-id "$cmd" --details --output json \
+            | jq -r '.CommandInvocations[] | "=== \(.InstanceId) [\(.Status)]\n\(.CommandPlugins[0].Output // "")"'
+          [ "${count:-0}" -gt 0 ] || { echo "::error::no instance tagged Deploy-$APP-$ENVIRONMENT=true is online in SSM"; exit 1; }
+          [ "$status" = Success ] || { echo "::error::release $ACTION ended with status $status"; exit 1; }
+          { echo "### $ACTION → $ENVIRONMENT"; echo "commit \`$SHA\` · SSM command \`$cmd\` · $count instance(s)"; } >> "$GITHUB_STEP_SUMMARY"

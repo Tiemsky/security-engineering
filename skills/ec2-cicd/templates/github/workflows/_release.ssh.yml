@@ -1,0 +1,127 @@
+name: Release (SSH fallback)
+
+# Reusable — FALLBACK for hosts outside AWS (VPS…). Prefer _release.ssm.yml on EC2.
+# Same host entrypoint and bundle as the SSM mode; only transport + secret source differ.
+#
+# Repository variables : APP_NAME
+# Environment secrets  : DEPLOY_SSH_HOST, DEPLOY_SSH_KEY, DEPLOY_SSH_FINGERPRINT (mandatory), ENV_FILE_B64
+# Host side            : user <app>-deploy (key-only, `restrict`), sudo limited to /usr/local/sbin/<app>-release
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      action: { type: string, default: deploy }
+      migrate: { type: boolean, default: true }
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    if: inputs.action == 'deploy'
+    name: Build, scan, push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Registry login + already-built check
+        id: check
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP: ${{ vars.APP_NAME }}
+        run: |
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/$APP"
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$repo:$SHA" >/dev/null 2>&1 && docker manifest inspect "$repo:release-$SHA" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.check.outputs.exists == 'false'
+
+      - name: Build image
+        if: steps.check.outputs.exists == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: __DOCKERFILE__
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ env.REPO }}:${{ env.SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image scan (Trivy)
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          ignore=""; [ -f .trivyignore ] && ignore="--ignorefile /src/.trivyignore"
+          # shellcheck disable=SC2086
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/src:ro" \
+            aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress $ignore "$REPO:$SHA"
+
+      - name: Build release bundle + push both
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          docker build -f deploy/Dockerfile.release -t "$REPO:release-$SHA" deploy/
+          docker push "$REPO:$SHA"
+          docker push "$REPO:release-$SHA"
+
+  deploy:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    name: ${{ inputs.action }} → ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: release-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read          # the host pulls with this job's short-lived token
+    steps:
+      - name: Refuse to connect without a pinned host key
+        env:
+          FP: ${{ secrets.DEPLOY_SSH_FINGERPRINT }}
+          ENVB64: ${{ secrets.ENV_FILE_B64 }}
+        run: |
+          [ -n "$FP" ] || { echo "::error::DEPLOY_SSH_FINGERPRINT is empty — MITM protection is mandatory"; exit 1; }
+          [ -n "$ENVB64" ] || { echo "::error::ENV_FILE_B64 is empty for ${{ inputs.environment }}"; exit 1; }
+
+      - name: Release over SSH (restricted user, single sudo entrypoint)
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          APP: ${{ vars.APP_NAME }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          MIGRATE: ${{ inputs.migrate }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          host: ${{ secrets.DEPLOY_SSH_HOST }}
+          username: ${{ vars.APP_NAME }}-deploy
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_SSH_FINGERPRINT }}
+          command_timeout: 20m
+          envs: APP,ENVIRONMENT,ACTION,MIGRATE,SHA,ACTOR,ENV_FILE_B64,GHCR_TOKEN
+          script: |
+            set -euo pipefail
+            bin="/usr/local/sbin/$APP-release"
+            actor="$(printf '%s' "$ACTOR" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-64)"
+            printf '%s' "$ENV_FILE_B64" | base64 -d | sudo -n "$bin" --env "$ENVIRONMENT" --action put-env
+            tag=""; [ "$ACTION" = deploy ] && tag="$SHA"
+            printf '%s\n' "$GHCR_TOKEN" | sudo -n "$bin" --env "$ENVIRONMENT" --action "$ACTION" --tag "$tag" \
+              --migrate "$MIGRATE" --actor "$actor" --registry-token-stdin
