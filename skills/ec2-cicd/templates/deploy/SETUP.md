@@ -237,6 +237,7 @@ Apache : vhost avec `ProxyPreserveHost On`, `RequestHeader set X-Forwarded-Proto
    ```
 2. Bascule avec sauvegarde et **restauration automatique** si `nginx -t` échoue (liste les fichiers trouvés) :
    ```bash
+   bash   # ouvre un shell bash (la boucle sur $F ne fonctionne pas dans zsh) ; `exit` à la fin
    TS=$(date +%Y%m%d%H%M%S); F="/etc/nginx/sites-available/<fichier1>.conf /etc/nginx/sites-available/<fichier2>.conf"
    for f in $F; do sudo cp "$f" "/root/$(basename "$f").bak.$TS"; done
    sudo sed -i 's#proxy_pass http://127.0.0.1:<ancien-port>;#proxy_pass http://__APP_ID___<env>;#' $F
@@ -298,6 +299,26 @@ Puis redéploie la dernière version (second rollback, ou *Deploy staging* sur l
   `gh secret delete <NOM> --repo __GITHUB_REPO__` — une fois que **plus aucun workflow, sur aucune branche**,
   ne les référence.
 - Anciens workflows/scripts de déploiement : dans une PR dédiée, après un premier déploiement réussi.
+
+## 12. Au quotidien : ajouter, modifier ou supprimer une variable
+
+On change **SSM**, puis on **redéploie**. Ne jamais éditer le `.env` sur le serveur : il est regénéré à chaque déploiement.
+
+1. CloudShell (`<env>` = `staging` ou `production`) :
+   ```bash
+   aws ssm put-parameter --overwrite --type SecureString --name /__APP__/<env>/MA_VARIABLE --value="ma valeur"
+   read -rs V && aws ssm put-parameter --overwrite --type SecureString --name /__APP__/<env>/MON_SECRET --value="$V"; unset V   # secret : saisie masquée
+   aws ssm delete-parameter --name /__APP__/<env>/MA_VARIABLE
+   aws ssm get-parameters-by-path --path /__APP__/<env>/ --query 'Parameters[].Name' --output text | tr '\t' '\n'   # noms seulement
+   ```
+2. Appliquer :
+   - **staging** : *Actions →* le run *Deploy staging* **le plus récent** *→ Re-run all jobs* (un ancien run redéploierait
+     un ancien code). L'image déjà dans ECR est réutilisée.
+   - **production** : *Actions → Deploy production → Run workflow* (`main`), `migrate` décoché si seule une variable change, puis approuver.
+
+À savoir : le **rollback ne relit pas SSM** (il garde le `.env` courant) · pas d'apostrophe `'`, de retour à la ligne ni
+de `${AUTRE}` dans une valeur · une variable fixée dans `environment:` du compose l'emporte sur SSM · quand le code a
+besoin d'une nouvelle variable, la créer dans SSM (les deux environnements) **avant** de merger, et l'ajouter à `.env.example`.
 
 ## Dépannage
 

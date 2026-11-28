@@ -151,7 +151,7 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("APP_ENV", yaml.safe_load((T / "deploy/docker-compose.yml").read_text())["x-app"]["environment"])
         self.assertIn("GID=auto", (T / "deploy/bootstrap.sh").read_text())
         setup = (T / "deploy/SETUP.md").read_text()
-        for marker in ("### 8C.", "SMOKE_PATHS", "config --hash"):
+        for marker in ("### 8C.", "SMOKE_PATHS", "config --hash", "## 12. Au quotidien"):
             self.assertIn(marker, setup)
 
     def test_scripts_are_strict_and_executable(self):
