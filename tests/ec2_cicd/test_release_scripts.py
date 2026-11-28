@@ -72,7 +72,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("APP_KEY='base64:c3R1Yi1rZXk='", r["env"])
         self.assertIn("DB_PASSWORD='p@ss$word with spaces'", r["env"])
         self.assertNotIn("bad-key", r["env"])
-        self.assertEqual(r["env.stat"].split(), ["640", "0", "33"])
+        self.assertEqual(r["env.stat"].split(), ["640", "0", "82"])
         self.assertNotIn("p@ss", r["scenario.log"] + r["calls.log"], "secret values must never be printed")
 
     def test_aws_cli_installed_as_snap_is_found(self):   # regression: Ubuntu EC2 has /snap/bin/aws only
@@ -80,6 +80,32 @@ class ReleaseScriptTests(unittest.TestCase):
                               '"$R" --env staging --action deploy --tag "$A"')
         self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
         self.assertIn("APP_KEY='base64:c3R1Yi1rZXk='", r["env"])
+
+    def test_env_group_follows_the_image_user_and_a_numeric_override(self):   # regression: root:33 on an alpine image → HTTP 500
+        r = self.run_scenario('grep -x ENV_FILE_GID=auto /etc/demo-api/staging.conf && "$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertIn(f"--entrypoint id 123456789012.dkr.ecr.eu-west-3.amazonaws.com/demo-api:{A} -g www-data", r["calls.log"])
+        self.assertEqual(r["env.stat"].split(), ["640", "0", "82"])
+        r = self.run_scenario('sed -i "s/^ENV_FILE_GID=.*/ENV_FILE_GID=1000/" /etc/demo-api/staging.conf && "$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["env.stat"].split(), ["640", "0", "1000"]); self.assertNotIn("--entrypoint id", r["calls.log"])
+
+    def test_unknown_runtime_user_aborts_before_any_switch(self):
+        r = self.run_scenario('touch /work/no_user && "$R" --env staging --action deploy --tag "$A"')
+        self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("cannot resolve the group", r["scenario.log"])
+        self.assertNotIn("active_slot", r)
+
+    def test_unreadable_env_keeps_old_slot_serving_even_if_health_is_200(self):
+        r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && touch /work/env_unreadable && '
+                              '"$R" --env staging --action deploy --tag "$B"')
+        self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("is not readable by 'www-data'", r["scenario.log"])
+        self.assertEqual(r["active_slot"].strip(), "blue"); self.assertIn("server 127.0.0.1:18091;", r["upstream.conf"])
+        self.assertEqual(r["events"][-1]["result"], "failed")
+
+    def test_failing_smoke_route_keeps_old_slot_serving(self):
+        r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && echo /api/ping > /work/failing_path && '
+                              '"$R" --env staging --action deploy --tag "$B"')
+        self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("smoke check /api/ping answered '500'", r["scenario.log"])
+        self.assertEqual(r["active_slot"].strip(), "blue"); self.assertEqual(r["current_tag"].strip(), A)
 
     def test_unrepresentable_secret_fails_and_keeps_previous_env(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && '
@@ -162,4 +188,4 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("--registry-token-stdin", r["scenario.log"])          # the first deploy was refused for lack of token
         self.assertIn("docker login ghcr.io --username deploy --password-stdin", r["calls.log"])
         self.assertNotIn("ghs_stubtoken", r["calls.log"] + r["scenario.log"])
-        self.assertEqual(r["env.stat"].split(), ["640", "0", "33"]); self.assertEqual(r["current_tag"].strip(), A)
+        self.assertEqual(r["env.stat"].split(), ["640", "0", "82"]); self.assertEqual(r["current_tag"].strip(), A)

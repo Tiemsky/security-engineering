@@ -60,8 +60,13 @@ Read before writing anything, and quote what you found in the report:
 4. **Fill every `__PLACEHOLDER__`** from discovery: `__APP__` (lowercase slug), `__PHP_VERSION__`,
    `__PHP_EXTENSIONS__` (same as the image), `__DOCKERFILE__`, `__CONTAINER_PORT__`, `__STATEFUL_SERVICES__`,
    `__WORKER_SERVICES__`, `__GITHUB_REPO__`, `__AWS_REGION__`, `__PROXY__`, `__TRANSPORT__`, `__REGISTRY__`,
-   `__SECRETS__`, `__STAGING_PORTS__`, `__PRODUCTION_PORTS__`, `__APP_ID__` (the slug with `-` → `_`, e.g. `dor_api`: Nginx upstream name prefix).
-5. **Adapt, do not invent**: port the real topology into `deploy/docker-compose.yml` (keep existing volume and
+   `__SECRETS__`, `__SMOKE_PATHS__` (public read-only routes that query the database), `__STAGING_PORTS__`, `__PRODUCTION_PORTS__`, `__APP_ID__` (the slug with `-` → `_`, e.g. `dor_api`: Nginx upstream name prefix).
+5. **Parity with what runs today** (a health route alone proves nothing): carry over every service's resource
+   limits, healthchecks, stop grace periods and `environment:` values; check which user the app processes run as
+   and what the entrypoint reads from the process environment. On an adopted host copy stateful service
+   definitions **verbatim** and compare `docker compose config --hash` with the previous file. Set `SMOKE_PATHS`.
+   Hosts already blue/green with the same service names follow SETUP.md §8C.
+   **Adapt, do not invent**: port the real topology into `deploy/docker-compose.yml` (keep existing volume and
    network names; on an adopted host keep the stateful services' `container_name` so compose does not recreate
    the database, and set `--compose-project` in SETUP.md), the CI database service to the real engine, the
    post-deploy commands to what the project runs today. Multi-role images: `MIGRATE_RUN_ARGS`/`MIGRATE_CMD`
@@ -105,6 +110,9 @@ Read before writing anything, and quote what you found in the report:
   `deploy/*.sh`, cfn-lint of `deploy/aws`, `docker compose config` of the bundle topology, bundle build,
   no secret in `deploy.env`. All PASS before delivering; paste the real output.
 - When feasible locally: `docker build` of the production image and the same Trivy command as CI.
+- **Run the real image with the generated compose** (isolated names/ports, `.env` mode 0640 owned by the group the
+  scripts will set): migrate, then each `SMOKE_PATHS` route must answer 2xx and the worker must see the real
+  database as its runtime user. If not run, report the deployment as **Unverified**.
 - Host-script behaviour (blue/green switch, failed health check, proxy configtest failure, failed migration,
   rollback, argument injection, SSM `.env` rendering) is covered by this repo's `tests/ec2_cicd` — do not fork
   `release.sh`/`deploy.sh` per project; improve the template and its tests instead.

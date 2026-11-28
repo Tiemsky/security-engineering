@@ -7,7 +7,7 @@ set -uo pipefail
 mkdir -p /work /bundle /out
 : > /work/calls.log
 cp /tpl/deploy.sh /tpl/docker-compose.yml /bundle/
-sed -e 's/__STATEFUL_SERVICES__//' -e 's/__WORKER_SERVICES__/worker scheduler/' \
+sed -e 's/__STATEFUL_SERVICES__//' -e 's/__WORKER_SERVICES__/worker scheduler/' -e 's#__SMOKE_PATHS__#/api/ping#' \
     -e 's/^HEALTH_TIMEOUT=.*/HEALTH_TIMEOUT=4/' -e 's/^DRAIN_SECONDS=.*/DRAIN_SECONDS=0/' /tpl/deploy.env > /bundle/deploy.env
 cat > /work/ssm.json <<'JSON'
 {"Parameters":[

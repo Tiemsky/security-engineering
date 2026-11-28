@@ -22,6 +22,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${APP:?}" "${IMAGE:?}" "${IMAGE_TAG:?}" "${ENV_FILE:?}" "${STATE_DIR:?}" "${BLUE_PORT:?}" "${GREEN_PORT:?}"
 : "${PROXY:?}" "${UPSTREAM_FILE:?}" "${MIGRATE:=false}" "${COMPOSE_PROJECT:?}"
 : "${HEALTH_PATH:=/up}" "${HEALTH_TIMEOUT:=120}" "${DRAIN_SECONDS:=10}" "${STATEFUL_SERVICES:=}" "${WORKER_SERVICES:=}"
+: "${SMOKE_PATHS:=}" "${RUNTIME_USER=www-data}" "${ENV_CONTAINER_PATH:=/var/www/html/.env}"
 : "${MIGRATE_CMD=php artisan migrate --force}" "${MIGRATE_RUN_ARGS:=}"   # `=` not `:=`: MIGRATE_CMD="" is valid
 export IMAGE IMAGE_TAG ENV_FILE BLUE_PORT GREEN_PORT
 
@@ -66,6 +67,20 @@ if [ -z "$ok" ]; then
   "${COMPOSE[@]}" stop "$IDLE_SVC" >/dev/null 2>&1 || true
   die "$IDLE_SVC failed its health check — aborted, $OLD_SVC still serving traffic"
 fi
+
+# A framework health route can answer 200 while every real request fails: check what it does not.
+abort_idle() { "${COMPOSE[@]}" logs --no-color --tail 60 "$IDLE_SVC" || true
+               "${COMPOSE[@]}" stop "$IDLE_SVC" >/dev/null 2>&1 || true
+               die "$1 — aborted, $OLD_SVC still serving traffic"; }
+if [ -n "$RUNTIME_USER" ]; then
+  "${COMPOSE[@]}" exec -T -u "$RUNTIME_USER" "$IDLE_SVC" test -r "$ENV_CONTAINER_PATH" \
+    || abort_idle "$ENV_CONTAINER_PATH is not readable by '$RUNTIME_USER' in $IDLE_SVC (check ENV_FILE_GID in the host config)"
+fi
+for path in $SMOKE_PATHS; do
+  code="$(curl -sS -o /dev/null --max-time 20 -H 'Accept: application/json' -w '%{http_code}' "http://127.0.0.1:$PORT$path" || true)"
+  [[ "$code" =~ ^2[0-9][0-9]$ ]] || abort_idle "smoke check $path answered '$code'"
+  log "smoke check $path → $code"
+done
 
 log "switching $PROXY upstream → :$PORT ($IDLE)"
 backup="$(mktemp)"; cp -f "$UPSTREAM_FILE" "$backup" 2>/dev/null || : > "$backup"

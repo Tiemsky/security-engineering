@@ -62,7 +62,8 @@ case "$(stat -c '%a' "$CONF")" in *[2367]?|*[2367]) die "$CONF must not be group
 # shellcheck source=/dev/null
 . "$CONF"
 : "${REGISTRY:?}" "${IMAGE_REPO:?}" "${ENV_SOURCE:?}" "${BASE_DIR:?}" "${PROXY:?}" "${UPSTREAM_FILE:?}"
-: "${BLUE_PORT:?}" "${GREEN_PORT:?}" "${KEEP_RELEASES:=5}" "${ENV_FILE_GID:=33}" "${FRAMEWORK:=laravel}"
+: "${BLUE_PORT:?}" "${GREEN_PORT:?}" "${KEEP_RELEASES:=5}" "${ENV_FILE_GID:=auto}" "${RUNTIME_USER:=www-data}" "${FRAMEWORK:=laravel}"
+[[ "$ENV_FILE_GID" =~ ^([0-9]+|auto)$ ]] || die "ENV_FILE_GID must be a number or auto"
 
 STATE_DIR="$BASE_DIR/state"; SHARED_DIR="$BASE_DIR/shared"; RELEASES_DIR="$BASE_DIR/releases"
 ENV_FILE="$SHARED_DIR/.env"
@@ -107,8 +108,19 @@ render_env_from_ssm() {  # SSM Parameter Store (SecureString) → $ENV_FILE, ato
         printf "%s='%s'\n" "$key" "$val"
       done > "$tmp" || { rm -f "$tmp"; die "failed to render .env from SSM ($SSM_PREFIX)"; }
   grep -q '^APP_KEY=' "$tmp" || [ "$FRAMEWORK" != laravel ] || { rm -f "$tmp"; die "rendered .env has no APP_KEY — check $SSM_PREFIX"; }
-  chown "root:$ENV_FILE_GID" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ENV_FILE"
+  chown root:root "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ENV_FILE"
   log ".env rendered from SSM ($(wc -l < "$ENV_FILE") keys, values not shown)"
+}
+
+set_env_group() {  # set_env_group <tag> — group-read for the user the app runs as INSIDE that image
+  local gid="$ENV_FILE_GID"
+  if [ "$gid" = auto ]; then   # www-data is 33 on Debian images but 82 on Alpine ones: ask the image
+    gid="$(docker run --rm --network none --entrypoint id "$IMAGE_REPO:$1" -g "$RUNTIME_USER" 2>/dev/null)" \
+      || die "cannot resolve the group of '$RUNTIME_USER' in the image — set RUNTIME_USER or a numeric ENV_FILE_GID in $CONF"
+    [[ "$gid" =~ ^[0-9]+$ ]] || die "unexpected group id '$gid' for '$RUNTIME_USER'"
+  fi
+  chown "root:$gid" "$ENV_FILE"; chmod 0640 "$ENV_FILE"
+  log ".env readable by root and gid $gid"
 }
 
 fetch_bundle() {  # release bundle image (FROM scratch, /release/*) → $RELEASES_DIR/<tag>
@@ -149,6 +161,7 @@ run_deploy() {  # run_deploy <tag> <migrate>
   docker pull -q "$IMAGE_REPO:$tag" >/dev/null
   registry_logout
   if [ "$ENV_SOURCE" = ssm ]; then render_env_from_ssm; else [ -s "$ENV_FILE" ] || die "$ENV_FILE missing — run --action put-env first"; fi
+  set_env_group "$tag"
 
   if invoke_bundle "$tag" "$migrate"; then
     emit_event succeeded "$tag"; prune_releases
@@ -167,7 +180,7 @@ case "$ACTION" in
     tmp="$(mktemp "$SHARED_DIR/.env.XXXXXX")"; cat > "$tmp"
     [ -s "$tmp" ] || { rm -f "$tmp"; die "empty .env on stdin"; }
     grep -q '^APP_KEY=' "$tmp" || [ "$FRAMEWORK" != laravel ] || { rm -f "$tmp"; die ".env on stdin has no APP_KEY"; }
-    chown "root:$ENV_FILE_GID" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ENV_FILE"; log ".env installed (values not shown)" ;;
+    chown root:root "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ENV_FILE"; log ".env installed (values not shown)" ;;
   deploy)
     log "━━ $APP_NAME/$ENV_NAME deploy $TAG (migrate=$MIGRATE_ARG) ━━"
     run_deploy "$TAG" "$MIGRATE_ARG" ;;
@@ -178,6 +191,7 @@ case "$ACTION" in
     log "━━ $APP_NAME/$ENV_NAME rollback → $prev (migrations NOT reverted) ━━"
     # The image is normally still local; log in only if it has to be pulled again.
     docker image inspect "$IMAGE_REPO:$prev" >/dev/null 2>&1 || { registry_login; docker pull -q "$IMAGE_REPO:$prev" >/dev/null; registry_logout; }
+    set_env_group "$prev"
     emit_event started "$prev"
     if invoke_bundle "$prev" false; then
       emit_event rolled_back "$prev"

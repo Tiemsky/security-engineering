@@ -144,15 +144,17 @@ aws ssm put-parameter --overwrite --type SecureString --name $P/DB_PASSWORD --va
 
 ### 5B. Projet existant (reprendre son `.env` actuel)
 1. Sur ton poste : `scp <serveur>:<chemin>/.env ~/Downloads/app-<env>.env`
-2. CloudShell → *Upload file* → `app-<env>.env`, puis :
+2. Valeurs qui utilisent `${…}` : l'ancien `.env` les remplaçait, SSM les garde **telles quelles**.
+   `grep -nE '\$\{' app-<env>.env` ne doit rien afficher, sinon écris la valeur réelle avant l'import.
+3. CloudShell → *Upload file* → `app-<env>.env`, puis :
    ```bash
    grep -E '^[A-Z][A-Z0-9_]*=' app-<env>.env | while IFS='=' read -r k v; do v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"; [ -n "$v" ] || { echo "vide, ignoré: $k"; continue; }; aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/$k" --value="$v" >/dev/null && echo "ok $k"; done
    ```
-3. Ajoute les valeurs qui étaient en dur dans l'**ancien compose** (`environment:` : `APP_ENV`, `APP_URL`…) :
+4. Ajoute les valeurs qui étaient en dur dans l'**ancien compose** (`environment:` : `APP_ENV`, `APP_URL`…) :
    ```bash
    for kv in APP_ENV=<env> APP_DEBUG=false APP_URL=https://<domaine>; do aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/${kv%%=*}" --value="${kv#*=}" >/dev/null && echo "ok ${kv%%=*}"; done
    ```
-4. Efface les copies : `shred -u app-<env>.env` (CloudShell) et `rm ~/Downloads/app-<env>.env` (poste).
+5. Efface les copies : `shred -u app-<env>.env` (CloudShell) et `rm ~/Downloads/app-<env>.env` (poste).
 
 Vérification (noms seulement, jamais les valeurs) :
 ```bash
@@ -192,9 +194,11 @@ Attendu dans le job *deploy* :
 .env rendered from SSM (N keys, values not shown)
 migrations (one-off, pre-switch)…
 health check http://127.0.0.1:<port-blue>/up …
+smoke check <route> → 200
 ✓ traffic on blue (:<port-blue>)
 ```
-Vérification sur le serveur : `curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port-blue>/up` → `200`.
+Vérification sur le serveur : une route qui **lit la base**, pas seulement `/up` (qui peut répondre 200 alors
+que toute l'API est en erreur) : `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port-blue><route>` → `200`.
 
 ## 8. Brancher le proxy sur le blue/green
 
@@ -244,6 +248,17 @@ Apache : vhost avec `ProxyPreserveHost On`, `RequestHeader set X-Forwarded-Proto
    Retour arrière : restaurer les `/root/*.bak.$TS`, `sudo systemctl reload nginx`.
    Apache : remplace `ProxyPass`/`ProxyPassReverse` vers l'ancien port par `Include /etc/__APP__/<env>-upstream.conf`,
    puis `sudo apache2ctl configtest && sudo systemctl reload apache2`.
+
+### 8C. Machine **déjà en blue/green** avec les mêmes services `app-blue` / `app-green`
+⚠️ Ici le premier déploiement **recrée un slot et arrête l'autre**, celui qui sert le trafic. Si le proxy lit
+encore l'ancien fichier d'upstream à ce moment-là : **coupure**. Donc, après le bootstrap et **avant** le premier
+déploiement, avec l'ancienne pipeline désactivée (`gh workflow disable <fichier>`) :
+1. Écrire dans `/etc/__APP__/<env>-upstream.conf` le port **actuellement servi** (copie de l'ancien fichier).
+2. Copier le slot actif (`blue`/`green`) dans `/opt/__APP__/<env>/state/active_slot`.
+3. Faire pointer le proxy sur le nouveau fichier, tester, recharger : le trafic ne change pas.
+4. Seulement ensuite, déployer. Les services de base de données doivent être définis **à l'identique**
+   (`docker compose … config --hash <service>` = label `com.docker.compose.config-hash` du conteneur),
+   sinon compose les recrée (courte interruption) : sauvegarde obligatoire avant.
 
 ## 9. Tester le rollback
 
@@ -298,6 +313,8 @@ Puis redéploie la dernière version (second rollback, ou *Deploy staging* sur l
 | `contains a single quote or newline` | Valeur non représentable | La stocker en base64 et la décoder dans l'app |
 | `failed its health check` | La nouvelle version ne répond pas sur `/up` | Logs du conteneur dans le job ; l'ancienne version sert toujours |
 | `nginx -t failed — upstream restored` | Config Nginx invalide | Rien n'a basculé ; corriger le vhost (étape 8) |
+| `/up` répond 200 mais l'API répond 500 | L'utilisateur PHP ne lit pas le `.env`, ou variables attendues par l'entrypoint absentes du compose | `docker exec -u www-data <slot> test -r /var/www/html/.env` ; `ENV_FILE_GID=auto` dans `/etc/__APP__/<env>.conf` ; `SMOKE_PATHS` dans `deploy/deploy.env` |
+| `is not readable by 'www-data'` / `smoke check … answered` | Contrôle avant bascule en échec | L'ancienne version sert toujours : corriger, puis redéployer |
 | Pas de bouton **Rollback** / *Run workflow* dans *Actions* | Fichier absent de la branche par défaut | Merger sur la branche par défaut, ou rollback sur la machine (§9A) |
 | `grep` ne trouve pas le vhost | `sites-enabled` = liens symboliques | Chercher dans `sites-available`, par port |
 | Image Trivy en échec | CVE HIGH/CRITICAL corrigeable | Mettre à jour l'image de base / les paquets ; exception motivée et datée dans `.trivyignore` |
