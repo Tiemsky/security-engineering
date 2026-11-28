@@ -43,6 +43,12 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("server 127.0.0.1:18091;", r["upstream.conf"])
         self.assertIn("active_slot=none", r["scenario.log"])
 
+    def test_bootstrap_declares_the_nginx_upstream_in_conf_d(self):
+        r = self.run_scenario('cat /etc/nginx/conf.d/demo-api-staging-upstream.conf')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertIn("upstream demo_api_staging { include /etc/demo-api/staging-upstream.conf; keepalive 16; }", r["scenario.log"])
+        self.assertIn("proxy_pass http://demo_api_staging;", r["bootstrap.log"])
+
     def test_first_and_second_deploy_alternate_slots(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" --migrate true --actor ci-bot && '
                               'cp /etc/demo-api/staging-upstream.conf /out/upstream.first && '
