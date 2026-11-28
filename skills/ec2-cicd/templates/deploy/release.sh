@@ -25,7 +25,8 @@
 # =============================================================================
 set -euo pipefail
 umask 077
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# /snap/bin: Ubuntu installs the AWS CLI (and the SSM agent) as snaps; without it `aws` is not found.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 
 log()  { echo "[$(date -u '+%H:%M:%SZ')] → $*"; }
 die()  { echo "[$(date -u '+%H:%M:%SZ')] ✗ $*" >&2; exit 1; }

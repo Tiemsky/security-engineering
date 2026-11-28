@@ -69,6 +69,12 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(r["env.stat"].split(), ["640", "0", "33"])
         self.assertNotIn("p@ss", r["scenario.log"] + r["calls.log"], "secret values must never be printed")
 
+    def test_aws_cli_installed_as_snap_is_found(self):   # regression: Ubuntu EC2 has /snap/bin/aws only
+        r = self.run_scenario('mkdir -p /snap/bin && mv /usr/local/bin/aws /snap/bin/aws && '
+                              '"$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertIn("APP_KEY='base64:c3R1Yi1rZXk='", r["env"])
+
     def test_unrepresentable_secret_fails_and_keeps_previous_env(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && '
                               'jq \'.Parameters[1].Value = ("it" + ([39] | implode) + "s")\' /work/ssm.json > /work/s && mv /work/s /work/ssm.json && '
