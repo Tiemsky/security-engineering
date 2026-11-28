@@ -27,6 +27,34 @@ jobs:
       REPO: ${{ vars.ECR_REPOSITORY }}
       SHA: ${{ github.sha }}
     steps:
+      # Fail fast with an actionable message instead of "Input required and not supplied: aws-region".
+      - name: Check pipeline configuration (repository variables)
+        env:
+          APP_NAME: ${{ vars.APP_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          AWS_BUILD_ROLE_ARN: ${{ vars.AWS_BUILD_ROLE_ARN }}
+        run: |
+          bad=0
+          need() {  # need NAME REGEX WHERE — these are variables, never secrets: values may be shown
+            local v="${!1:-}"
+            if [ -z "$v" ]; then echo "::error title=Missing variable $1::$1 is not set. Set it in $3."; bad=1
+            elif ! [[ "$v" =~ $2 ]]; then echo "::error title=Invalid variable $1::$1='$v' has an unexpected format. Expected in $3."; bad=1; fi
+          }
+          REPO_VARS="Settings → Secrets and variables → Actions → Variables (deploy/SETUP.md §6)"
+          need APP_NAME '^[a-z][a-z0-9-]{1,40}$' "$REPO_VARS"
+          need AWS_REGION '^[a-z]{2}(-gov|-iso[a-z]*)?-[a-z]+-[0-9]+$' "$REPO_VARS"
+          need ECR_REPOSITORY '^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(\.cn)?/[a-z0-9._/-]+$' "$REPO_VARS — output RepositoryUri of the <app>-cicd-shared stack (§2)"
+          need AWS_BUILD_ROLE_ARN '^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$' "$REPO_VARS — output BuildRoleArn of the <app>-cicd-shared stack (§2)"
+          if [ "$bad" = 0 ] && [[ "$ECR_REPOSITORY" != *".dkr.ecr.$AWS_REGION."* ]]; then
+            echo "::error title=Region mismatch::ECR_REPOSITORY is not in AWS_REGION=$AWS_REGION."; bad=1
+          fi
+          if [ "$bad" != 0 ]; then
+            echo "### ❌ Pipeline not configured — see deploy/SETUP.md (nothing was built or deployed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "configuration OK"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -95,6 +123,30 @@ jobs:
       group: release-${{ inputs.environment }}
       cancel-in-progress: false
     steps:
+      # Also the only check on a rollback (the build job is skipped then).
+      - name: Check pipeline configuration (repository + environment variables)
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          APP_NAME: ${{ vars.APP_NAME }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          bad=0
+          need() {  # need NAME REGEX WHERE — these are variables, never secrets: values may be shown
+            local v="${!1:-}"
+            if [ -z "$v" ]; then echo "::error title=Missing variable $1::$1 is not set. Set it in $3."; bad=1
+            elif ! [[ "$v" =~ $2 ]]; then echo "::error title=Invalid variable $1::$1='$v' has an unexpected format. Expected in $3."; bad=1; fi
+          }
+          need APP_NAME '^[a-z][a-z0-9-]{1,40}$' "Settings → Secrets and variables → Actions → Variables (deploy/SETUP.md §6)"
+          need AWS_REGION '^[a-z]{2}(-gov|-iso[a-z]*)?-[a-z]+-[0-9]+$' "Settings → Secrets and variables → Actions → Variables (deploy/SETUP.md §6)"
+          need AWS_DEPLOY_ROLE_ARN '^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$' \
+            "Settings → Environments → $ENVIRONMENT → Environment variables (deploy/SETUP.md §5) — output DeployRoleArn of the <app>-cicd-$ENVIRONMENT stack (§3)"
+          if [ "$bad" != 0 ]; then
+            echo "### ❌ Pipeline not configured for $ENVIRONMENT — see deploy/SETUP.md (nothing was deployed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "configuration OK for $ENVIRONMENT"
+
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
