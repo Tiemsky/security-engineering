@@ -109,6 +109,8 @@ Read before writing anything, and quote what you found in the report:
   rollback, argument injection, SSM `.env` rendering) is covered by this repo's `tests/ec2_cicd` — do not fork
   `release.sh`/`deploy.sh` per project; improve the template and its tests instead.
 - Human acceptance, listed in SETUP.md: first staging release, then a staging rollback, then production.
+  `workflow_dispatch` workflows (`rollback.yml`, manual production) only get a UI button once the file is on the
+  default branch: say so in the report, and test the first rollback on the host (SETUP.md §9A).
 
 ## 9. Failure handling
 - Ambiguous hosting facts (EC2 or not, proxy, ports, adopted volumes) → ask; never guess ports on a shared host.
