@@ -143,6 +143,17 @@ class TemplateTests(unittest.TestCase):
         for marker in ("branche par défaut", "workflow_dispatch", "### 9A. Sur la machine", "--action rollback", "### 9B."):
             self.assertIn(marker, sec)
 
+    def test_runtime_readability_and_smoke_guards_exist(self):   # regression: /up 200 while the API answered 500
+        deploy = (T / "deploy/deploy.sh").read_text()
+        self.assertLess(deploy.index("test -r"), deploy.index('log "switching $PROXY upstream'))
+        self.assertLess(deploy.index("for path in $SMOKE_PATHS"), deploy.index('log "switching $PROXY upstream'))
+        self.assertIn('SMOKE_PATHS="__SMOKE_PATHS__"', (T / "deploy/deploy.env").read_text())
+        self.assertIn("APP_ENV", yaml.safe_load((T / "deploy/docker-compose.yml").read_text())["x-app"]["environment"])
+        self.assertIn("GID=auto", (T / "deploy/bootstrap.sh").read_text())
+        setup = (T / "deploy/SETUP.md").read_text()
+        for marker in ("### 8C.", "SMOKE_PATHS", "config --hash", "## 12. Au quotidien"):
+            self.assertIn(marker, setup)
+
     def test_scripts_are_strict_and_executable(self):
         for s in ("release.sh", "deploy.sh", "bootstrap.sh"):
             p = T / "deploy" / s; text = p.read_text()

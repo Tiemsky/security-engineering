@@ -24,7 +24,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$(id -u)" = 0 ] || die "run as root"
 
 APP="" ENV_NAME="" MODE="" REGISTRY="" IMAGE_REPO="" REGION="" PROXY="" BLUE="" GREEN=""
-COMPOSE_PROJECT="" BASE_DIR="" GID=33 GHCR_USER="deploy" PUBKEY="" FRAMEWORK=laravel
+COMPOSE_PROJECT="" BASE_DIR="" GID=auto GHCR_USER="deploy" PUBKEY="" FRAMEWORK=laravel
 while [ $# -gt 0 ]; do
   case "$1" in
     --app) APP="$2"; shift 2;; --env) ENV_NAME="$2"; shift 2;; --mode) MODE="$2"; shift 2;;
@@ -44,7 +44,7 @@ done
 [[ "$PROXY" =~ ^(apache|nginx)$ ]] || die "--proxy: apache|nginx"
 [[ "$BLUE" =~ ^[0-9]{4,5}$ && "$GREEN" =~ ^[0-9]{4,5}$ && "$BLUE" != "$GREEN" ]] || die "--blue-port/--green-port: two distinct ports"
 [[ "$IMAGE_REPO" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+$ ]] || die "--image-repo: registry/repository (lowercase, no tag)"
-[[ "$GID" =~ ^[0-9]+$ ]] || die "--env-file-gid: numeric gid of the app user inside the image (www-data = 33)"
+[[ "$GID" =~ ^([0-9]+|auto)$ ]] || die "--env-file-gid: auto (resolved from the image) or a numeric gid"
 [[ "$FRAMEWORK" =~ ^(laravel|nestjs|generic)$ ]] || die "--framework: laravel|nestjs|generic"
 { [ "$MODE" = ssm ] || [ "$REGISTRY" = ecr ]; } && [ -z "$REGION" ] && die "--region required for SSM mode or ECR"
 [ "$MODE" = ssh ] && [ ! -f "$PUBKEY" ] && die "--ssh-pubkey <file> required in SSH mode"
@@ -62,7 +62,7 @@ if [ "$MODE" = ssm ]; then
 fi
 
 install -d -m 0750 -o root -g root "$BASE_DIR" "$BASE_DIR/releases" "$BASE_DIR/state" "/etc/$APP"
-install -d -m 0750 -o root -g "$GID" "$BASE_DIR/shared"
+install -d -m 0750 -o root -g root "$BASE_DIR/shared"
 install -d -m 0755 -o root -g root /usr/local/sbin
 install -m 0755 -o root -g root "$HERE/release.sh" "/usr/local/sbin/$APP-release"
 
