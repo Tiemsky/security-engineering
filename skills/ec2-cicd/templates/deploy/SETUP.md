@@ -120,6 +120,10 @@ gh api -X POST repos/$R/environments/production/deployment-branch-policies -f na
 gh variable set AWS_DEPLOY_ROLE_ARN --repo $R --env production --body <DeployRoleArn de la stack production>
 ```
 Seul développeur ? N'active pas *Prevent self-review* : tu ne pourrais plus approuver tes propres déploiements.
+⚠️ **Dépôt privé sans offre adaptée** : `reviewers` est refusé (HTTP 422, *billing plan*). Crée alors l'environnement
+sans cette clé **et retire `push: branches: [main]` de `deploy-production.yml`** (garde `workflow_dispatch`) : sinon
+chaque push sur `main` déploie la production sans aucune approbation.
+Dependabot : `target-branch: develop` dans `.github/dependabot.yml`, pour que les mises à jour passent par le staging.
 Équivalent web : *Settings → Environments* et *Settings → Secrets and variables → Actions → Variables*.
 
 Vérification : `gh variable list --repo $R` et `gh variable list --repo $R --env <env>`.
@@ -148,18 +152,42 @@ aws ssm put-parameter --overwrite --type SecureString --name $P/DB_PASSWORD --va
    `grep -nE '\$\{' app-<env>.env` ne doit rien afficher, sinon écris la valeur réelle avant l'import.
 3. CloudShell → *Upload file* → `app-<env>.env`, puis :
    ```bash
-   grep -E '^[A-Z][A-Z0-9_]*=' app-<env>.env | while IFS='=' read -r k v; do v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"; [ -n "$v" ] || { echo "vide, ignoré: $k"; continue; }; aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/$k" --value="$v" >/dev/null && echo "ok $k"; done
+   grep -E '^[A-Z][A-Z0-9_]*=' app-<env>.env | while IFS= read -r line; do
+     line="${line%$'\r'}"; k="${line%%=*}"; v="${line#*=}"      # ne JAMAIS découper avec IFS='=' : le « = » final serait perdu
+     case $v in \"*\") v="${v#\"}"; v="${v%\"}";; \'*\') v="${v#\'}"; v="${v%\'}";; esac
+     [ -n "$v" ] || { echo "vide, ignoré: $k"; continue; }
+     aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/$k" --value="$v" >/dev/null && echo "ok $k"
+   done
    ```
 4. Ajoute les valeurs qui étaient en dur dans l'**ancien compose** (`environment:` : `APP_ENV`, `APP_URL`…) :
    ```bash
    for kv in APP_ENV=<env> APP_DEBUG=false APP_URL=https://<domaine>; do aws ssm put-parameter --overwrite --type SecureString --name "/__APP__/<env>/${kv%%=*}" --value="${kv#*=}" >/dev/null && echo "ok ${kv%%=*}"; done
    ```
-5. Efface les copies : `shred -u app-<env>.env` (CloudShell) et `rm ~/Downloads/app-<env>.env` (poste).
+5. **Compare avant de basculer** : sur le serveur, les valeurs lues dans SSM doivent être identiques au `.env`
+   (n'afficher que les noms des clés différentes) — c'est ce contrôle qui a révélé une `APP_KEY` tronquée.
+6. Efface les copies : `shred -u app-<env>.env` (CloudShell) et `rm ~/Downloads/app-<env>.env` (poste).
 
 Vérification (noms seulement, jamais les valeurs) :
 ```bash
 aws ssm get-parameters-by-path --path /__APP__/<env>/ --query 'Parameters[].Name' --output text | tr '\t' '\n'
 ```
+
+### 5C. Isoler les secrets de production
+`AmazonSSMManagedInstanceCore` autorise `ssm:GetParameter` sur **tous** les paramètres : toute machine qui connaît
+un nom peut le lire, y compris le staging, a fortiori avec un **rôle partagé**. Interdiction explicite (CloudShell),
+à poser sur chaque rôle utilisé par des machines non-prod (ou sur le rôle partagé) :
+```bash
+cat > deny.json <<'EOF'
+{"Version":"2012-10-17","Statement":[{"Effect":"Deny",
+ "Action":["ssm:GetParameter","ssm:GetParameters","ssm:GetParametersByPath","ssm:GetParameterHistory"],
+ "Resource":["arn:aws:ssm:__AWS_REGION__:<COMPTE>:parameter/__APP__/production","arn:aws:ssm:__AWS_REGION__:<COMPTE>:parameter/__APP__/production/*"],
+ "Condition":{"ArnNotEquals":{"ec2:SourceInstanceARN":"arn:aws:ec2:__AWS_REGION__:<COMPTE>:instance/<INSTANCE_PROD>"}}}]}
+EOF
+aws iam put-role-policy --role-name <ROLE> --policy-name __APP__-production-only-from-prod --policy-document file://deny.json
+```
+Preuve, depuis chaque serveur (n'affiche que le nom) :
+`aws ssm get-parameter --region __AWS_REGION__ --name /__APP__/production/APP_ENV --query Parameter.Name --output text`
+→ `AccessDeniedException` hors prod, le nom sur la prod. Les autres applications **de la machine de prod** gardent l'accès.
 
 ## 6. Préparer la machine — `bootstrap.sh` (2 min, en SSH sur le serveur)
 

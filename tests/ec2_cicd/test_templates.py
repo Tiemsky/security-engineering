@@ -1,5 +1,5 @@
 """Static guarantees of skills/ec2-cicd/templates (no Docker needed)."""
-import json, re, unittest
+import json, pathlib, re, subprocess, tempfile, textwrap, unittest
 import yaml
 from common import ROOT
 
@@ -152,6 +152,29 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("GID=auto", (T / "deploy/bootstrap.sh").read_text())
         setup = (T / "deploy/SETUP.md").read_text()
         for marker in ("### 8C.", "SMOKE_PATHS", "config --hash", "## 12. Au quotidien"):
+            self.assertIn(marker, setup)
+
+    def test_documented_ssm_import_keeps_values_intact(self):   # regression: trailing "=" of APP_KEY was dropped
+        setup = (T / "deploy/SETUP.md").read_text()
+        block = re.search(r"```bash\n(\s+grep -E .*?done)\n\s+```", setup, re.S).group(1)
+        script = textwrap.dedent(block).replace("<env>", "staging")
+        env_file = "APP_KEY=base64:abc=\nA=x==\nQ=\"hello world\"\nS='a=b='\nW=trail=\r\nEMPTY=\n# C=no\n"
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "app-staging.env").write_text(env_file, newline="")
+            stub = 'aws() { while [ $# -gt 0 ]; do case $1 in --name) n=$2; shift;; --value=*) v=${1#--value=};; esac; shift; done; printf "%s\\t%s\\n" "${n##*/}" "$v" >> out; }\n'
+            r = subprocess.run(["bash", "-c", stub + script], cwd=d, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = dict(l.split("\t", 1) for l in (pathlib.Path(d) / "out").read_text().splitlines())
+        self.assertEqual(got, {"APP_KEY": "base64:abc=", "A": "x==", "Q": "hello world", "S": "a=b=", "W": "trail="})
+        self.assertIn("vide, ignoré: EMPTY", r.stdout)
+
+    def test_release_output_is_not_truncated_and_updates_go_through_staging(self):
+        wf = (WF / "_release.ssm.yml").read_text()
+        self.assertIn("get-command-invocation", wf); self.assertNotIn("CommandPlugins[0].Output", wf)
+        dep = yaml.safe_load((T / "github/dependabot.yml").read_text())["updates"]
+        self.assertEqual({u["target-branch"] for u in dep}, {"develop"})
+        setup = (T / "deploy/SETUP.md").read_text()
+        for marker in ("### 5C.", "ec2:SourceInstanceARN", "HTTP 422", "target-branch: develop"):
             self.assertIn(marker, setup)
 
     def test_scripts_are_strict_and_executable(self):
