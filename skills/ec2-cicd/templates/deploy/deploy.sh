@@ -36,9 +36,12 @@ die()  { echo "[$(date -u '+%H:%M:%SZ')] ✗ $*" >&2; exit 1; }
 "${COMPOSE[@]}" config -q || die "docker-compose.yml is invalid for this release"
 
 if [ -n "$STATEFUL_SERVICES" ]; then
-  log "stateful services up: $STATEFUL_SERVICES"
+  log "stateful services up (never recreated by a deploy): $STATEFUL_SERVICES"
+  # --no-recreate: a moved image tag on the host (another app pulled postgres:16-alpine…) or a config
+  # edit would otherwise restart the database/cache — and lose a non-persistent Redis. Upgrading them is a
+  # deliberate manual operation. Missing services are still created, stopped ones started.
   # shellcheck disable=SC2086
-  "${COMPOSE[@]}" up -d --wait $STATEFUL_SERVICES
+  "${COMPOSE[@]}" up -d --wait --no-recreate $STATEFUL_SERVICES
 fi
 
 if [ "$MIGRATE" = true ]; then

@@ -107,6 +107,13 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("smoke check /api/ping answered '500'", r["scenario.log"])
         self.assertEqual(r["active_slot"].strip(), "blue"); self.assertEqual(r["current_tag"].strip(), A)
 
+    def test_stateful_services_are_never_recreated_by_a_deploy(self):   # regression: moved image tag would wipe Redis
+        r = self.run_scenario("sed -i 's/^STATEFUL_SERVICES=.*/STATEFUL_SERVICES=\"postgres redis\"/' /bundle/deploy.env && "
+                              '"$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        up = [l for l in r["calls.log"].splitlines() if l.endswith("postgres redis")]
+        self.assertEqual(len(up), 1, r["calls.log"]); self.assertIn(" up -d --wait --no-recreate postgres redis", up[0])
+
     def test_unrepresentable_secret_fails_and_keeps_previous_env(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && '
                               'jq \'.Parameters[1].Value = ("it" + ([39] | implode) + "s")\' /work/ssm.json > /work/s && mv /work/s /work/ssm.json && '

@@ -121,6 +121,10 @@ Read before writing anything, and quote what you found in the report:
   default branch: say so in the report, and test the first rollback on the host (SETUP.md §9A).
 
 ## 9. Failure handling
+- `Not authorized to perform sts:AssumeRoleWithWebIdentity` → read `sub_claim_prefix` (immutable OIDC subjects on
+  recent repositories) and pass it without `repo:` as `GitHubRepo`; check it during discovery.
+- A deploy never recreates stateful services (`--no-recreate`); do not compare only config hashes — a moved image
+  tag also recreates containers.
 - Required reviewers refused by the GitHub plan → production stays `workflow_dispatch` only; never leave a
   `push: main` trigger without an approval gate. Shared or SSM-managed instance roles → SETUP.md §5C deny.
 - Ambiguous hosting facts (EC2 or not, proxy, ports, adopted volumes) → ask; never guess ports on a shared host.
