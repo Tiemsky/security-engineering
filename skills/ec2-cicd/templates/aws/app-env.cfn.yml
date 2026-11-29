@@ -20,7 +20,9 @@ Parameters:
     AllowedValues: [staging, production]
   GitHubRepo:
     Type: String
-    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    # "owner/repo", or "owner@123/repo@456" when the repository uses immutable OIDC subjects:
+    #   gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix   (without "repo:")
+    AllowedPattern: "^[A-Za-z0-9_.-]+(@[0-9]+)?/[A-Za-z0-9_.-]+(@[0-9]+)?$"
   InstanceRoleName:
     Type: String
     Description: Existing IAM role of the EC2 instance profile (must also have AmazonSSMManagedInstanceCore)

@@ -66,6 +66,11 @@ Fais d'abord **staging** de bout en bout, puis recommence les étapes 3 à 10 av
    Attendu : `Successfully created/updated stack`. Crée le dépôt ECR `__APP__` (tags immuables, scan) et le
    rôle `__APP__-gh-build` (utilisable seulement depuis `main`/`develop` de `__GITHUB_REPO__`).
 
+⚠️ **`GitHubRepo` = le préfixe du sujet OIDC**, pas toujours `owner/repo`. Les dépôts récents utilisent un format
+immuable (`owner@123/repo@456`). Vérifie avant de créer les stacks et passe la valeur **sans `repo:`** :
+`gh api repos/__GITHUB_REPO__/actions/oidc/customization/sub --jq .sub_claim_prefix`
+Sinon : `Not authorized to perform sts:AssumeRoleWithWebIdentity`.
+
 ## 3. La machine de l'environnement (10 min) — remplace `<env>` par `staging` ou `production`
 
 1. **EC2 → Instances** : clique sur la machine. Note l'**ID** (`i-…`) et le champ **Rôle IAM**.

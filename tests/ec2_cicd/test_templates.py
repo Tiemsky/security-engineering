@@ -177,6 +177,15 @@ class TemplateTests(unittest.TestCase):
         for marker in ("### 5C.", "ec2:SourceInstanceARN", "HTTP 422", "target-branch: develop"):
             self.assertIn(marker, setup)
 
+    def test_oidc_repository_parameter_accepts_immutable_subjects_only_in_valid_shape(self):
+        for f in ("app-shared.cfn.yml", "app-env.cfn.yml"):
+            pat = yaml.load((T / "aws" / f).read_text(), Loader=_CfnLoader)["Parameters"]["GitHubRepo"]["AllowedPattern"]
+            for ok in ("owner/repo", "owner@42318635/repo@1348262418"):
+                self.assertRegex(ok, pat, f)
+            for bad in ("owner/*", "owner/repo:ref", "a b/c", "owner@x/repo"):
+                self.assertNotRegex(bad, pat, f)
+        self.assertIn("sub_claim_prefix", (T / "deploy/SETUP.md").read_text())
+
     def test_scripts_are_strict_and_executable(self):
         for s in ("release.sh", "deploy.sh", "bootstrap.sh"):
             p = T / "deploy" / s; text = p.read_text()
