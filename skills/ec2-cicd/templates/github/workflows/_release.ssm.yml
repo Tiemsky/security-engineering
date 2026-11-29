@@ -182,8 +182,11 @@ jobs:
               --query 'Commands[0].[Status,TargetCount]' --output text)
             case "$status" in Success|Failed|Cancelled|TimedOut) break;; esac
           done
-          aws ssm list-command-invocations --command-id "$cmd" --details --output json \
-            | jq -r '.CommandInvocations[] | "=== \(.InstanceId) [\(.Status)]\n\(.CommandPlugins[0].Output // "")"'
+          # list-command-invocations truncates output at 2500 characters; get-command-invocation returns up to 24000.
+          for id in $(aws ssm list-command-invocations --command-id "$cmd" --query 'CommandInvocations[].InstanceId' --output text); do
+            aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --output json \
+              | jq -r '"=== \(.InstanceId) [\(.Status)]\n\(.StandardOutputContent)\n--- stderr\n\(.StandardErrorContent)"'
+          done
           [ "${count:-0}" -gt 0 ] || { echo "::error::no instance tagged Deploy-$APP-$ENVIRONMENT=true is online in SSM"; exit 1; }
           [ "$status" = Success ] || { echo "::error::release $ACTION ended with status $status"; exit 1; }
           { echo "### $ACTION → $ENVIRONMENT"; echo "commit \`$SHA\` · SSM command \`$cmd\` · $count instance(s)"; } >> "$GITHUB_STEP_SUMMARY"
