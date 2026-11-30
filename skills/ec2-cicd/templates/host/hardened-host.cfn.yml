@@ -190,6 +190,8 @@ Resources:
           exec > >(tee /var/log/host-setup.log) 2>&1
           export DEBIAN_FRONTEND=noninteractive
           PROXY='${Proxy}'
+          # AWS agents (inventory, GuardDuty, Inspector) install packages during the first minutes: wait for them
+          printf 'DPkg::Lock::Timeout "900";\n' > /etc/apt/apt.conf.d/90-wait-for-package-lock
           apt-get update
           apt-get -y upgrade
           if [ "$PROXY" = apache ]; then web="apache2 python3-certbot-apache"; else web="nginx python3-certbot-nginx"; fi
@@ -247,7 +249,7 @@ Resources:
           gpg --homedir "$work/gnupg" --batch --quiet --import "$work/amazon-cloudwatch-agent.gpg"
           signature=$(gpg --homedir "$work/gnupg" --batch --status-fd 1 --verify "$work/amazon-cloudwatch-agent.deb.sig" "$work/amazon-cloudwatch-agent.deb")
           grep -q '^\[GNUPG:\] VALIDSIG 937616F3450B7D806CBD9725D58167303B789C72 ' <<<"$signature"
-          dpkg -i "$work/amazon-cloudwatch-agent.deb"
+          apt-get install -y "$work/amazon-cloudwatch-agent.deb"
           rm -rf "$work"
           if [ "$PROXY" = apache ]; then weblogs=/var/log/apache2; else weblogs=/var/log/nginx; fi
           cat > /etc/host-logs.json <<JSON

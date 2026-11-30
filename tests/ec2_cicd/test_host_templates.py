@@ -55,8 +55,14 @@ class HardenedHostTests(unittest.TestCase):
         self.assertEqual(self.res["LogGroup"]["DeletionPolicy"], "RetainExceptOnCreate")
         script = user_data()
         self.assertIn("VALIDSIG 937616F3450B7D806CBD9725D58167303B789C72", script)
-        self.assertLess(script.index("VALIDSIG"), script.index("dpkg -i"), "verify before installing")
+        self.assertLess(script.index("VALIDSIG"), script.index('apt-get install -y "$work/'), "verify before installing")
         self.assertIn('"run_as_user": "root"', script)   # only root may reach the metadata service
+
+    def test_package_installs_wait_for_the_lock(self):   # regression: an AWS agent held it and the first boot stopped
+        script = user_data()
+        self.assertIn('DPkg::Lock::Timeout "900";', script)
+        self.assertLess(script.index("DPkg::Lock::Timeout"), script.index("apt-get update"))
+        self.assertNotRegex(script, r"(?m)^\s*dpkg -i ")   # dpkg itself never waits
 
     def test_daily_snapshots_target_this_host(self):
         details = self.res["BackupPolicy"]["Properties"]["PolicyDetails"]
