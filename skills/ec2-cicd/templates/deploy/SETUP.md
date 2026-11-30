@@ -94,6 +94,12 @@ Sinon : `Not authorized to perform sts:AssumeRoleWithWebIdentity`.
    aws cloudformation deploy --stack-name __APP__-cicd-<env> --template-file app-env.cfn.yml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides AppName=__APP__ Environment=<env> GitHubRepo=__GITHUB_REPO__ InstanceRoleName=<NOM_DU_ROLE>
    aws ec2 create-tags --resources <INSTANCE_ID> --tags Key=Deploy-__APP__-<env>,Value=true
    ```
+   ⚠️ **Changement de machine : retire d'abord le tag de l'ancienne.** Chaque livraison part vers **toutes** les
+   machines qui le portent, secrets compris. La liste doit ensuite ne contenir que la nouvelle :
+   ```bash
+   aws ec2 delete-tags --resources <ANCIEN_ID> --tags Key=Deploy-__APP__-<env>
+   aws ec2 describe-instances --filters Name=tag:Deploy-__APP__-<env>,Values=true --query 'Reservations[].Instances[].InstanceId'
+   ```
    Le rôle de déploiement ne peut lancer **que** la commande `__APP__-<env>-release`, et **seulement** sur les
    machines portant ce tag. Une machine partagée porte simplement un tag par app et par environnement.
 5. **Les valeurs pour GitHub** :

@@ -1,0 +1,38 @@
+# docker-compose.yml — Next.js runtime topology for staging AND production (same file).
+# Shipped in the release bundle; driven only by deploy.sh (never `up` by hand).
+# The container is locked down on purpose: if the application is exploited, the intruder gets an unprivileged
+# process on a read-only filesystem, with no other application's files and no Docker socket.
+
+x-app: &app
+  image: ${IMAGE}:${IMAGE_TAG}
+  restart: unless-stopped
+  init: true
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  mem_limit: 1g
+  cpus: "1.5"   # also caps what a hijacked process can burn
+  # The only writable places, in memory and without execute permission
+  tmpfs:
+    - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    - /app/.next/cache:size=256m,uid=10001,gid=10001,noexec,nosuid,nodev
+  # Server-side variables, rendered from SSM on the host. NEXT_PUBLIC_* values are fixed at BUILD time.
+  env_file: ["${ENV_FILE}"]
+  networks: [backend]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  app-blue:
+    <<: *app
+    ports: ["127.0.0.1:${BLUE_PORT}:3000"]
+  app-green:
+    <<: *app
+    ports: ["127.0.0.1:${GREEN_PORT}:3000"]
+
+networks:
+  backend:

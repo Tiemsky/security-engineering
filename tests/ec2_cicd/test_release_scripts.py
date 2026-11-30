@@ -190,6 +190,13 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
         self.assertIn(" run --rm --no-deps -e CONTAINER_ROLE=migrate app-blue\n", r["calls.log"])
 
+    def test_no_migration_command_skips_the_step_instead_of_starting_the_server(self):   # apps without a database
+        r = self.run_scenario("sed -i -e 's/^MIGRATE_CMD=.*/MIGRATE_CMD=\"\"/' /bundle/deploy.env && "
+                              '"$R" --env staging --action deploy --tag "$A" --migrate true')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertIn("no migration command configured", r["scenario.log"])
+        self.assertNotIn(" run --rm --no-deps ", r["calls.log"])
+
     def test_rollback_returns_to_previous_release_without_migrations(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && "$R" --env staging --action deploy --tag "$B" && '
                               ': > /work/calls.log && echo "123456789012.dkr.ecr.eu-west-3.amazonaws.com/demo-api:$A" > /work/local_images && '

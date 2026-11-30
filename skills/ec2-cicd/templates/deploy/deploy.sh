@@ -46,7 +46,10 @@ if [ -n "$STATEFUL_SERVICES" ]; then
   "${COMPOSE[@]}" up -d --wait --no-recreate $STATEFUL_SERVICES
 fi
 
-if [ "$MIGRATE" = true ]; then
+if [ "$MIGRATE" = true ] && [ -z "$MIGRATE_CMD$MIGRATE_RUN_ARGS" ]; then
+  # without a command, `compose run` would start the web server and never return
+  log "no migration command configured — nothing to migrate"
+elif [ "$MIGRATE" = true ]; then
   log "migrations (one-off, pre-switch)…"
   # shellcheck disable=SC2086
   "${COMPOSE[@]}" run --rm --no-deps $MIGRATE_RUN_ARGS app-blue $MIGRATE_CMD || die "migration failed — aborted, current release untouched"

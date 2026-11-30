@@ -1,0 +1,87 @@
+name: CI
+
+# Next.js gate. Runs on every PR, as the FIRST job of every deploy (workflow_call), and daily on the default
+# branch so that a newly published vulnerability is reported even when nothing changes.
+on:
+  pull_request:
+  workflow_call:
+  schedule:
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    name: Dependency audit, lifecycle scripts, secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # A script added to package.json runs on every developer machine and CI job. Each one that is really
+      # needed is listed, as `name=command`, in .npm-lifecycle-allow and reviewed like code.
+      - name: Refuse unreviewed install scripts
+        run: |
+          node -e '
+            const fs = require("fs");
+            const scripts = require("./package.json").scripts || {};
+            const allowed = fs.existsSync(".npm-lifecycle-allow")
+              ? fs.readFileSync(".npm-lifecycle-allow", "utf8").split("\n").map(l => l.trim()) : [];
+            const bad = ["preinstall", "install", "postinstall", "prepare"]
+              .filter(n => scripts[n] && !allowed.includes(n + "=" + scripts[n]));
+            if (bad.length) { console.error("::error::unreviewed lifecycle script(s) in package.json: " + bad.join(", ")); process.exit(1); }
+          '
+
+      # Fails on any high or critical advisory of what ships to production (Next.js included).
+      - name: npm audit (production deps, high+)
+        run: npm audit --omit=dev --audit-level=high
+
+      # Reviewed false positives go in .gitleaksignore (fingerprints), never by disabling the step.
+      - name: Secret scan (gitleaks)
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro"
+          zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          dir /repo --redact --no-banner --exit-code 1
+
+  quality:
+    name: Lint, types, tests, build
+    needs: security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install (no dependency scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Type check
+        run: npm run typecheck --if-present
+
+      - name: Tests
+        run: npm test --if-present
+
+      - name: Build
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"

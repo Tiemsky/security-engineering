@@ -6,6 +6,9 @@ name: CI
 on:
   pull_request:
   workflow_call:
+  # Daily on the default branch: a version that was safe when deployed gets new advisories later.
+  schedule:
+    - cron: "17 5 * * *"
 
 permissions:
   contents: read

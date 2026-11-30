@@ -12,7 +12,7 @@ def load(name):
 def user_data():
     """The first-boot script as the instance receives it (CloudFormation variables filled in)."""
     block = load("hardened-host.cfn.yml")["Resources"]["Instance"]["Properties"]["UserData"]["Fn::Base64"]
-    return block.replace("${Proxy}", "apache")
+    return block.replace("${Proxy}", "apache").replace("${LogGroup}", "/hosts/test")
 
 class HardenedHostTests(unittest.TestCase):
     def setUp(self):
@@ -27,7 +27,9 @@ class HardenedHostTests(unittest.TestCase):
         self.assertTrue(egress, "without egress rules EC2 allows everything")
         self.assertTrue(all(r["IpProtocol"] == "tcp" and r["FromPort"] == r["ToPort"] for r in egress))
         public = {r["FromPort"] for r in egress if r["CidrIp"] == "0.0.0.0/0"}
-        self.assertEqual(public, {80, 443, 587})
+        self.assertEqual(public, {80, 443, "SmtpPort"})
+        smtp = load("hardened-host.cfn.yml")["Parameters"]["SmtpPort"]
+        self.assertEqual(smtp["AllowedValues"], ["587", "465"])
 
     def test_rules_have_no_stray_keys(self):   # an unquoted comma in a flow mapping creates one
         props = self.res["SecurityGroup"]["Properties"]
@@ -38,11 +40,35 @@ class HardenedHostTests(unittest.TestCase):
     def test_role_cannot_read_parameters_and_has_no_managed_policy(self):
         role = self.res["Role"]["Properties"]
         self.assertNotIn("ManagedPolicyArns", role)
-        actions = [a for p in role["Policies"] for s in p["PolicyDocument"]["Statement"] for a in s["Action"]]
+        policies = {p["PolicyName"]: p["PolicyDocument"]["Statement"] for p in role["Policies"]}
+        self.assertEqual(set(policies), {"ssm-agent", "ship-logs"})
+        actions = [a for s in policies["ssm-agent"] for a in s["Action"]]
         for a in actions:
             with self.subTest(action=a):
                 self.assertRegex(a, r"^(ssm|ssmmessages|ec2messages):[A-Za-z]+$")
                 self.assertFalse(a.startswith("ssm:GetParameter"))
+
+    def test_logs_leave_the_host_append_only(self):
+        [statement] = next(p for p in self.res["Role"]["Properties"]["Policies"] if p["PolicyName"] == "ship-logs")["PolicyDocument"]["Statement"]
+        self.assertEqual(sorted(statement["Action"]), ["logs:CreateLogStream", "logs:DescribeLogStreams", "logs:PutLogEvents"])
+        self.assertEqual(statement["Resource"], "LogGroup.Arn")
+        self.assertEqual(self.res["LogGroup"]["DeletionPolicy"], "Retain")
+        script = user_data()
+        self.assertIn("VALIDSIG 937616F3450B7D806CBD9725D58167303B789C72", script)
+        self.assertLess(script.index("VALIDSIG"), script.index("dpkg -i"), "verify before installing")
+        self.assertIn('"run_as_user": "root"', script)   # only root may reach the metadata service
+
+    def test_daily_snapshots_target_this_host(self):
+        details = self.res["BackupPolicy"]["Properties"]["PolicyDetails"]
+        tag = details["TargetTags"][0]
+        self.assertIn(tag, self.res["Instance"]["Properties"]["Tags"])
+        self.assertEqual(self.res["BackupPolicy"]["Properties"]["State"], "ENABLED")
+        self.assertGreaterEqual(load("hardened-host.cfn.yml")["Parameters"]["BackupRetentionDays"]["MinValue"], 7)
+
+    def test_cpu_alarm_catches_a_miner_using_half_the_host(self):
+        params = load("hardened-host.cfn.yml")["Parameters"]
+        self.assertLess(params["CpuAlarmPercent"]["Default"], 50)
+        self.assertEqual(self.res["CpuAlarm"]["Properties"]["Threshold"], "CpuAlarmPercent")
 
     def test_metadata_disk_and_deletion_protections(self):
         props = self.res["Instance"]["Properties"]
