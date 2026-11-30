@@ -43,6 +43,8 @@ Read before writing anything, and quote what you found in the report:
    (pick free ports; never reuse another app's), TLS location (vhost or ALB).
 
 ## 5. Detailed workflow
+0. **No trustworthy host?** (new project, shared or suspect machine): hand the human `templates/host/` (account
+   alerts + hardened host, see its README) before any deployment. These files are not copied into the project.
 1. **Decide the mode**: EC2 → SSM + OIDC + ECR + SSM Parameter Store (default). Non-AWS host → SSH fallback
    (GHCR, mandatory host fingerprint, restricted user, `.env` as an environment secret). State the choice.
 2. **Audit first if a pipeline exists**: fill the gap table of `references/standard.md` (control, current, target,
