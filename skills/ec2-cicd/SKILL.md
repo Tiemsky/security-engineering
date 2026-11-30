@@ -123,6 +123,8 @@ Read before writing anything, and quote what you found in the report:
 ## 9. Failure handling
 - `Not authorized to perform sts:AssumeRoleWithWebIdentity` → read `sub_claim_prefix` (immutable OIDC subjects on
   recent repositories) and pass it without `repo:` as `GitHubRepo`; check it during discovery.
+- Old images of the deployed app are removed after each release (`KEEP_IMAGES`, default 3); hosts adopted before
+  this existed need one manual cleanup, and projects need the new `deploy/deploy.sh`.
 - A deploy never recreates stateful services (`--no-recreate`); do not compare only config hashes — a moved image
   tag also recreates containers.
 - Required reviewers refused by the GitHub plan → production stays `workflow_dispatch` only; never leave a
