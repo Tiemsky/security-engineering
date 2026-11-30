@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account alerts: every GuardDuty finding of severity 7 or more is e-mailed. Deploy once per account and region,
+  independently of any host. The recipient must confirm the SNS subscription e-mail.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Team mailbox read every day (not a personal one)
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-security"
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AwsServicesPublishFromThisAccount
+            Effect: Allow
+            Principal: { Service: [events.amazonaws.com, cloudwatch.amazonaws.com] }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+
+  GuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-guardduty"
+      State: ENABLED
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: ["GuardDuty Finding"]
+        detail:
+          severity: [{ numeric: [">=", 7] }]   # 7 = high
+      Targets:
+        - Id: email
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap:
+              severity: $.detail.severity
+              type: $.detail.type
+              title: $.detail.title
+              region: $.detail.region
+              seen: $.detail.service.eventLastSeen
+            InputTemplate: |
+              "ALERTE SECURITE AWS - gravite <severity>"
+              "<title>"
+              "Type : <type>"
+              "Region : <region> - vue le <seen>"
+              "Console : GuardDuty > Findings. Traiter dans l'heure."
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+    Description: Pass as AlertTopicArn to the host stack
