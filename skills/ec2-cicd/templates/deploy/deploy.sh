@@ -24,6 +24,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${HEALTH_PATH:=/up}" "${HEALTH_TIMEOUT:=120}" "${DRAIN_SECONDS:=10}" "${STATEFUL_SERVICES:=}" "${WORKER_SERVICES:=}"
 : "${SMOKE_PATHS:=}" "${RUNTIME_USER=www-data}" "${ENV_CONTAINER_PATH:=/var/www/html/.env}"
 : "${MIGRATE_CMD=php artisan migrate --force}" "${MIGRATE_RUN_ARGS:=}"   # `=` not `:=`: MIGRATE_CMD="" is valid
+: "${KEEP_IMAGES:=3}"
+[[ "$KEEP_IMAGES" =~ ^[0-9]+$ ]] || KEEP_IMAGES=3
 export IMAGE IMAGE_TAG ENV_FILE BLUE_PORT GREEN_PORT
 
 # --env-file: `${DB_PASSWORD}`-style interpolation in docker-compose.yml resolves from the
@@ -130,5 +132,23 @@ if [ -n "$WORKER_SERVICES" ]; then
   "${COMPOSE[@]}" up -d --force-recreate --no-deps $WORKER_SERVICES
 fi
 
+# Every release leaves a tagged image behind; `image prune` alone never removes them and the disk fills up.
+# Only THIS image repository: the newest $KEEP_IMAGES stay, plus the current and previous release of every
+# environment on the host. No --force: docker keeps what a container still uses. A rollback to a removed
+# image pulls it from the registry again.
+prune_old_images() {
+  local keep tag
+  keep="$(cat "$STATE_DIR"/current_tag "$STATE_DIR"/previous_tag \
+              "$STATE_DIR"/../../*/state/current_tag "$STATE_DIR"/../../*/state/previous_tag 2>/dev/null || true)"
+  docker images "$IMAGE" --format '{{.CreatedAt}}|{{.Tag}}' 2>/dev/null | sort -r | cut -d'|' -f2 \
+    | grep -E '^[0-9a-f]{40}$' | tail -n "+$((KEEP_IMAGES + 1))" \
+    | while read -r tag; do
+        if grep -qxF "$tag" <<<"$keep"; then continue; fi
+        docker rmi "$IMAGE:$tag" >/dev/null 2>&1 || continue
+        docker rmi "$IMAGE:release-$tag" >/dev/null 2>&1 || true
+        log "removed old image ${tag:0:7}"
+      done || true
+}
+prune_old_images
 docker image prune -f >/dev/null 2>&1 || true
 log "━━ done: $APP/$ENV_NAME $IMAGE_TAG on $IDLE ━━"

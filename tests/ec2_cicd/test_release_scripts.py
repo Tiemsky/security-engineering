@@ -114,6 +114,27 @@ class ReleaseScriptTests(unittest.TestCase):
         up = [l for l in r["calls.log"].splitlines() if l.endswith("postgres redis")]
         self.assertEqual(len(up), 1, r["calls.log"]); self.assertIn(" up -d --wait --no-recreate postgres redis", up[0])
 
+    def test_old_images_of_this_app_are_removed_but_never_the_ones_needed(self):   # regression: disk filled up
+        tags = {n: n * 40 for n in "123456789"}   # 1 = A (previous), 2 = B (current), 9 = newest build
+        listing = "".join(f"2026-11-0{n} 10:00:00 +0000 UTC|{t}\\n2026-11-0{n} 10:00:00 +0000 UTC|release-{t}\\n"
+                          for n, t in tags.items()) + "2020-01-01 00:00:00 +0000 UTC|latest\\n"
+        r = self.run_scenario(f'"$R" --env staging --action deploy --tag "$A" && printf "{listing}" > /work/images && '
+                              f'mkdir -p /opt/demo-api/production/state && echo {tags["3"]} > /opt/demo-api/production/state/current_tag && '
+                              f'echo {tags["4"]} > /work/in_use && "$R" --env staging --action deploy --tag "$B"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        removed = [l.split()[2] for l in r["calls.log"].splitlines() if l.startswith("docker rmi ")]
+        repo = "123456789012.dkr.ecr.eu-west-3.amazonaws.com/demo-api:"
+        self.assertTrue(all(x.startswith(repo) for x in removed), removed)       # never another app's image
+        short = sorted(x[len(repo):] for x in removed)
+        # kept: 9,8,7 (newest), 2 current, 1 previous, 3 live in the sibling environment; 4 is in use (refused)
+        self.assertEqual(short, sorted([tags["4"], tags["5"], tags["6"], "release-" + tags["5"], "release-" + tags["6"]]))
+        self.assertIn("removed old image 5555555", r["scenario.log"]); self.assertNotIn("removed old image 4444444", r["scenario.log"])
+
+    def test_deploy_succeeds_when_there_is_no_old_image(self):
+        r = self.run_scenario('"$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"]); self.assertNotIn("docker rmi", r["calls.log"])
+        self.assertEqual(r["events"][-1]["result"], "succeeded")
+
     def test_unrepresentable_secret_fails_and_keeps_previous_env(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && '
                               'jq \'.Parameters[1].Value = ("it" + ([39] | implode) + "s")\' /work/ssm.json > /work/s && mv /work/s /work/ssm.json && '
