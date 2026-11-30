@@ -333,6 +333,12 @@ Puis redéploie la dernière version (second rollback, ou *Deploy staging* sur l
   ne les référence.
 - Anciens workflows/scripts de déploiement : dans une PR dédiée, après un premier déploiement réussi.
 
+## Mettre les workers en pause (bascule depuis un autre serveur, maintenance)
+Sur la machine, **avant** le déploiement : `sudo touch /opt/__APP__/<env>/state/workers_paused`. Les déploiements et
+rollbacks suivants ne démarrent ni worker ni planificateur (le journal l'indique : `workers PAUSED`). Pour les
+démarrer : `sudo rm /opt/__APP__/<env>/state/workers_paused`, puis relancer le déploiement du même commit.
+⚠️ Deux installations branchées sur la même base ne doivent jamais avoir leurs workers actifs en même temps.
+
 ## 12. Au quotidien : ajouter, modifier ou supprimer une variable
 
 On change **SSM**, puis on **redéploie**. Ne jamais éditer le `.env` sur le serveur : il est regénéré à chaque déploiement.
