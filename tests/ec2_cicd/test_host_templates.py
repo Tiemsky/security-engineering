@@ -52,7 +52,7 @@ class HardenedHostTests(unittest.TestCase):
         [statement] = next(p for p in self.res["Role"]["Properties"]["Policies"] if p["PolicyName"] == "ship-logs")["PolicyDocument"]["Statement"]
         self.assertEqual(sorted(statement["Action"]), ["logs:CreateLogStream", "logs:DescribeLogStreams", "logs:PutLogEvents"])
         self.assertEqual(statement["Resource"], "LogGroup.Arn")
-        self.assertEqual(self.res["LogGroup"]["DeletionPolicy"], "Retain")
+        self.assertEqual(self.res["LogGroup"]["DeletionPolicy"], "RetainExceptOnCreate")
         script = user_data()
         self.assertIn("VALIDSIG 937616F3450B7D806CBD9725D58167303B789C72", script)
         self.assertLess(script.index("VALIDSIG"), script.index("dpkg -i"), "verify before installing")
@@ -77,7 +77,8 @@ class HardenedHostTests(unittest.TestCase):
         self.assertTrue(all(m["Ebs"]["Encrypted"] for m in props["BlockDeviceMappings"]))
         self.assertTrue(props["DisableApiTermination"])
         self.assertNotIn("KeyName", props)
-        self.assertEqual(self.res["Instance"]["DeletionPolicy"], "Retain")
+        for name in ["Instance", "Address", "LogGroup"]:   # a failed first creation must be retryable
+            self.assertEqual((self.res[name]["DeletionPolicy"], self.res[name]["UpdateReplacePolicy"]), ("RetainExceptOnCreate", "Retain"))
         params = load("hardened-host.cfn.yml")["Parameters"]
         self.assertEqual(params["ContainerRoleAccess"]["Default"], "blocked")
 

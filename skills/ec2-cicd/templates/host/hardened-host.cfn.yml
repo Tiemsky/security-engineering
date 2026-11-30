@@ -75,7 +75,7 @@ Conditions:
 Resources:
   LogGroup:
     Type: AWS::Logs::LogGroup
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub "/hosts/${HostName}"
@@ -158,7 +158,7 @@ Resources:
 
   Instance:
     Type: AWS::EC2::Instance
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       ImageId: !Ref UbuntuAmi
@@ -269,7 +269,7 @@ Resources:
 
   Address:
     Type: AWS::EC2::EIP
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       Domain: vpc
