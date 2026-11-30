@@ -126,10 +126,19 @@ if declare -p POST_DEPLOY >/dev/null 2>&1; then
   done
 fi
 
+# Pause: `touch $STATE_DIR/workers_paused` on the host keeps queue workers and the scheduler of this
+# environment OFF across deploys and rollbacks (two installations on one database would run every job twice).
+# Remove the file and deploy again to start them.
 if [ -n "$WORKER_SERVICES" ]; then
-  log "recreating workers: $WORKER_SERVICES"
-  # shellcheck disable=SC2086
-  "${COMPOSE[@]}" up -d --force-recreate --no-deps $WORKER_SERVICES
+  if [ -e "$STATE_DIR/workers_paused" ]; then
+    warn "workers PAUSED ($STATE_DIR/workers_paused): not started — $WORKER_SERVICES"
+    # shellcheck disable=SC2086
+    "${COMPOSE[@]}" stop $WORKER_SERVICES || die "could not stop the paused workers — check them on the host NOW"
+  else
+    log "recreating workers: $WORKER_SERVICES"
+    # shellcheck disable=SC2086
+    "${COMPOSE[@]}" up -d --force-recreate --no-deps $WORKER_SERVICES
+  fi
 fi
 
 # Every release leaves a tagged image behind; `image prune` alone never removes them and the disk fills up.

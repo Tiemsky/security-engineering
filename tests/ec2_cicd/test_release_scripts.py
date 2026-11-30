@@ -135,6 +135,23 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(r["scenario_rc"], 0, r["scenario.log"]); self.assertNotIn("docker rmi", r["calls.log"])
         self.assertEqual(r["events"][-1]["result"], "succeeded")
 
+    def test_paused_workers_are_stopped_and_never_started_by_deploy_or_rollback(self):
+        r = self.run_scenario('mkdir -p /opt/demo-api/staging/state && touch /opt/demo-api/staging/state/workers_paused && '
+                              '"$R" --env staging --action deploy --tag "$A" && "$R" --env staging --action deploy --tag "$B" && '
+                              '"$R" --env staging --action rollback')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        ups = [l for l in r["calls.log"].splitlines() if " up " in l and ("worker" in l or "scheduler" in l)]
+        self.assertEqual(ups, [])
+        self.assertEqual(sum(l.endswith(" stop worker scheduler") for l in r["calls.log"].splitlines()), 3)
+        self.assertEqual(r["scenario.log"].count("workers PAUSED"), 3)
+
+    def test_removing_the_pause_file_starts_the_workers_again(self):
+        r = self.run_scenario('mkdir -p /opt/demo-api/staging/state && touch /opt/demo-api/staging/state/workers_paused && '
+                              '"$R" --env staging --action deploy --tag "$A" && rm /opt/demo-api/staging/state/workers_paused && '
+                              '"$R" --env staging --action deploy --tag "$A"')
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertEqual(sum(l.endswith(" up -d --force-recreate --no-deps worker scheduler") for l in r["calls.log"].splitlines()), 1)
+
     def test_unrepresentable_secret_fails_and_keeps_previous_env(self):
         r = self.run_scenario('"$R" --env staging --action deploy --tag "$A" && '
                               'jq \'.Parameters[1].Value = ("it" + ([39] | implode) + "s")\' /work/ssm.json > /work/s && mv /work/s /work/ssm.json && '
