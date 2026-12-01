@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   One hardened EC2 host for the ec2-cicd standard: dedicated instance role, no SSH, only 80/443 inbound, limited
-  outbound ports, IMDSv2 reserved to root, encrypted disk, CPU and status alarms. App permissions are added later by
-  aws/app-env.cfn.yml (InstanceRoleName = the RoleName output). Put one critical application per host.
+  outbound ports, IMDSv2 reserved to root, encrypted disk, logs shipped off the host, daily snapshots, CPU and status
+  alarms. App permissions are added later by aws/app-env.cfn.yml (InstanceRoleName = the RoleName output). Put one
+  critical application per host.
 
 Parameters:
   HostName:
@@ -21,6 +22,7 @@ Parameters:
   InstanceType:
     Type: String
     Default: t3.large
+    Description: x86_64 types only (the image and the log agent are amd64)
   VolumeGiB:
     Type: Number
     Default: 80
@@ -36,6 +38,28 @@ Parameters:
     Description: >
       "allowed" lets containers use the instance role (apps reading S3 without static keys). Only on a host that runs
       a single application.
+  SmtpPort:
+    Type: String
+    AllowedValues: ["587", "465"]
+    Default: "587"
+    Description: The only outbound e-mail port opened
+  CpuAlarmPercent:
+    Type: Number
+    Default: 40
+    MinValue: 10
+    MaxValue: 95
+    Description: >
+      Average CPU over 30 minutes that raises an alarm. Set it just above the normal peak: a miner limited to half of
+      the cores stays far below the usual 80 %.
+  LogRetentionDays:
+    Type: Number
+    AllowedValues: [90, 180, 365, 731]
+    Default: 365
+  BackupRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 7
+    MaxValue: 90
   AlertTopicArn:
     Type: String
     AllowedPattern: "^arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+$"
@@ -49,6 +73,14 @@ Conditions:
   ContainersUseRole: !Equals [!Ref ContainerRoleAccess, allowed]
 
 Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub "/hosts/${HostName}"
+      RetentionInDays: !Ref LogRetentionDays
+
   Role:
     Type: AWS::IAM::Role
     Properties:
@@ -92,6 +124,14 @@ Resources:
                   - ec2messages:GetMessages
                   - ec2messages:SendReply
                 Resource: "*"
+        # Append only: the host can add log lines, never delete or rewrite them
+        - PolicyName: ship-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt LogGroup.Arn
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -110,7 +150,7 @@ Resources:
       SecurityGroupEgress:
         - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "AWS APIs, registries and HTTPS" }
         - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: OS package mirrors }
-        - { IpProtocol: tcp, FromPort: 587, ToPort: 587, CidrIp: 0.0.0.0/0, Description: SMTP submission }
+        - { IpProtocol: tcp, FromPort: !Ref SmtpPort, ToPort: !Ref SmtpPort, CidrIp: 0.0.0.0/0, Description: SMTP submission }
         - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, CidrIp: !Ref VpcCidr, Description: PostgreSQL in the VPC }
         - { IpProtocol: tcp, FromPort: 3306, ToPort: 3306, CidrIp: !Ref VpcCidr, Description: MySQL in the VPC }
       Tags:
@@ -118,7 +158,7 @@ Resources:
 
   Instance:
     Type: AWS::EC2::Instance
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       ImageId: !Ref UbuntuAmi
@@ -126,6 +166,7 @@ Resources:
       IamInstanceProfile: !Ref InstanceProfile
       DisableApiTermination: true
       Monitoring: true
+      PropagateTagsToVolumeOnCreation: true
       MetadataOptions:
         HttpEndpoint: enabled
         HttpTokens: required
@@ -140,6 +181,7 @@ Resources:
           Ebs: { VolumeSize: !Ref VolumeGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: false }
       Tags:
         - { Key: Name, Value: !Ref HostName }
+        - { Key: Backup, Value: !Ref HostName }
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
@@ -148,11 +190,13 @@ Resources:
           exec > >(tee /var/log/host-setup.log) 2>&1
           export DEBIAN_FRONTEND=noninteractive
           PROXY='${Proxy}'
+          # AWS agents (inventory, GuardDuty, Inspector) install packages during the first minutes: wait for them
+          printf 'DPkg::Lock::Timeout "900";\n' > /etc/apt/apt.conf.d/90-wait-for-package-lock
           apt-get update
           apt-get -y upgrade
           if [ "$PROXY" = apache ]; then web="apache2 python3-certbot-apache"; else web="nginx python3-certbot-nginx"; fi
           # shellcheck disable=SC2086
-          apt-get install -y jq curl util-linux iptables unattended-upgrades docker.io docker-compose-v2 certbot $web
+          apt-get install -y jq curl util-linux gnupg iptables unattended-upgrades docker.io docker-compose-v2 certbot $web
           if [ "$PROXY" = apache ]; then a2enmod proxy proxy_http headers rewrite ssl; fi
           snap list aws-cli >/dev/null 2>&1 || snap install aws-cli --classic
 
@@ -194,11 +238,41 @@ Resources:
           grep -q '^tmpfs /dev/shm ' /etc/fstab || echo 'tmpfs /dev/shm tmpfs defaults,noexec,nosuid,nodev 0 0' >> /etc/fstab
           mount -o remount,noexec,nosuid,nodev /dev/shm
 
+          # Logs leave the host as they are written: what already reached CloudWatch cannot be erased from here.
+          # The agent package is installed only if signed by the Amazon CloudWatch Agent key (fingerprint pinned).
+          agent=https://amazoncloudwatch-agent.s3.amazonaws.com
+          work=$(mktemp -d)
+          for file in assets/amazon-cloudwatch-agent.gpg ubuntu/amd64/latest/amazon-cloudwatch-agent.deb ubuntu/amd64/latest/amazon-cloudwatch-agent.deb.sig; do
+            curl -fsSL --retry 5 -o "$work/$(basename "$file")" "$agent/$file"
+          done
+          mkdir -m 700 "$work/gnupg"
+          gpg --homedir "$work/gnupg" --batch --quiet --import "$work/amazon-cloudwatch-agent.gpg"
+          signature=$(gpg --homedir "$work/gnupg" --batch --status-fd 1 --verify "$work/amazon-cloudwatch-agent.deb.sig" "$work/amazon-cloudwatch-agent.deb")
+          grep -q '^\[GNUPG:\] VALIDSIG 937616F3450B7D806CBD9725D58167303B789C72 ' <<<"$signature"
+          apt-get install -y "$work/amazon-cloudwatch-agent.deb"
+          rm -rf "$work"
+          if [ "$PROXY" = apache ]; then weblogs=/var/log/apache2; else weblogs=/var/log/nginx; fi
+          cat > /etc/host-logs.json <<JSON
+          {
+            "agent": { "run_as_user": "root" },
+            "logs": { "logs_collected": { "files": { "collect_list": [
+              { "file_path": "/var/log/auth.log", "log_group_name": "${LogGroup}", "log_stream_name": "{instance_id}/auth" },
+              { "file_path": "/var/log/syslog", "log_group_name": "${LogGroup}", "log_stream_name": "{instance_id}/syslog" },
+              { "file_path": "$weblogs/*access.log", "log_group_name": "${LogGroup}", "log_stream_name": "{instance_id}/web-access", "publish_multi_logs": true },
+              { "file_path": "$weblogs/*error.log", "log_group_name": "${LogGroup}", "log_stream_name": "{instance_id}/web-error", "publish_multi_logs": true },
+              { "file_path": "/var/log/host-setup.log", "log_group_name": "${LogGroup}", "log_stream_name": "{instance_id}/host-setup" }
+            ] } } }
+          }
+          JSON
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/etc/host-logs.json -s
+
           date -u +%Y-%m-%dT%H:%M:%SZ > /var/lib/host-ready
           if [ -f /var/run/reboot-required ]; then shutdown -r +1; fi
 
   Address:
     Type: AWS::EC2::EIP
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Properties:
       Domain: vpc
       InstanceId: !Ref Instance
@@ -209,14 +283,14 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "${HostName}-cpu-high"
-      AlarmDescription: CPU above 80 % for 30 minutes - check for an unexpected process (mining) or a real overload
+      AlarmDescription: !Sub "CPU above ${CpuAlarmPercent} % for 30 minutes - look for an unexpected process (mining) or a real overload"
       Namespace: AWS/EC2
       MetricName: CPUUtilization
       Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
       Statistic: Average
       Period: 300
       EvaluationPeriods: 6
-      Threshold: 80
+      Threshold: !Ref CpuAlarmPercent
       ComparisonOperator: GreaterThanThreshold
       AlarmActions: [!Ref AlertTopicArn]
 
@@ -235,7 +309,40 @@ Resources:
       TreatMissingData: breaching
       AlarmActions: [!Ref AlertTopicArn]
 
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dlm.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole"
+
+  # Crash-consistent disk snapshots. Databases running on the host also need their own dumps, stored elsewhere.
+  BackupPolicy:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: !Sub "Daily snapshots of ${HostName}"
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt BackupRole.Arn
+      PolicyDetails:
+        PolicyType: EBS_SNAPSHOT_MANAGEMENT
+        ResourceTypes: [INSTANCE]
+        TargetTags:
+          - { Key: Backup, Value: !Ref HostName }
+        Schedules:
+          - Name: daily
+            CopyTags: true
+            CreateRule: { Interval: 24, IntervalUnit: HOURS, Times: ["02:00"] }
+            RetainRule: { Count: !Ref BackupRetentionDays }
+
 Outputs:
+  LogGroupName:
+    Value: !Ref LogGroup
+    Description: Off-host logs of this machine
   RoleName:
     Value: !Ref Role
     Description: InstanceRoleName parameter of aws/app-env.cfn.yml

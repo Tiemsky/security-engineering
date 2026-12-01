@@ -37,6 +37,23 @@ die()  { echo "[$(date -u '+%H:%M:%SZ')] ✗ $*" >&2; exit 1; }
 
 "${COMPOSE[@]}" config -q || die "docker-compose.yml is invalid for this release"
 
+# One topology for every environment, but an environment may get a service from outside (production database on
+# RDS while staging runs it in a container): the app's secrets then hold EXTERNAL_SERVICES="postgres" and that
+# service is not started here. Read, never sourced: the file holds secrets and arbitrary values.
+EXTERNAL="$(sed -nE "s/^EXTERNAL_SERVICES=['\"]?([^'\"]*)['\"]?[[:space:]]*\$/\1/p" "$ENV_FILE" 2>/dev/null | tail -n 1)"
+[[ "$EXTERNAL" =~ ^[A-Za-z0-9_\ -]*$ ]] || die "EXTERNAL_SERVICES: service names separated by spaces"
+if [ -n "${EXTERNAL// /}" ]; then
+  for service in $EXTERNAL; do   # a typo would silently start a local database next to the real one
+    [[ " $STATEFUL_SERVICES " == *" $service "* ]] || die "EXTERNAL_SERVICES names '$service', which is not in STATEFUL_SERVICES"
+  done
+  local_services=""
+  for service in $STATEFUL_SERVICES; do
+    if [[ " $EXTERNAL " == *" $service "* ]]; then log "$service is external in this environment: not started here"
+    else local_services="${local_services:+$local_services }$service"; fi
+  done
+  STATEFUL_SERVICES="$local_services"
+fi
+
 if [ -n "$STATEFUL_SERVICES" ]; then
   log "stateful services up (never recreated by a deploy): $STATEFUL_SERVICES"
   # --no-recreate: a moved image tag on the host (another app pulled postgres:16-alpine…) or a config
@@ -46,7 +63,10 @@ if [ -n "$STATEFUL_SERVICES" ]; then
   "${COMPOSE[@]}" up -d --wait --no-recreate $STATEFUL_SERVICES
 fi
 
-if [ "$MIGRATE" = true ]; then
+if [ "$MIGRATE" = true ] && [ -z "$MIGRATE_CMD$MIGRATE_RUN_ARGS" ]; then
+  # without a command, `compose run` would start the web server and never return
+  log "no migration command configured — nothing to migrate"
+elif [ "$MIGRATE" = true ]; then
   log "migrations (one-off, pre-switch)…"
   # shellcheck disable=SC2086
   "${COMPOSE[@]}" run --rm --no-deps $MIGRATE_RUN_ARGS app-blue $MIGRATE_CMD || die "migration failed — aborted, current release untouched"
