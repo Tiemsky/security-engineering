@@ -107,6 +107,30 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("smoke check /api/ping answered '500'", r["scenario.log"])
         self.assertEqual(r["active_slot"].strip(), "blue"); self.assertEqual(r["current_tag"].strip(), A)
 
+    def _external(self, value, tail='"$R" --env staging --action deploy --tag "$A" --migrate true'):
+        return self.run_scenario(
+            "sed -i 's/^STATEFUL_SERVICES=.*/STATEFUL_SERVICES=\"postgres redis\"/' /bundle/deploy.env && "
+            """jq '.Parameters += [{"Name":"/demo-api/staging/EXTERNAL_SERVICES","Value":"%s"}]' /work/ssm.json > /tmp/s """
+            "&& cp /tmp/s /work/ssm.json && %s" % (value, tail))
+
+    def test_external_database_is_not_started_but_the_rest_is(self):   # production on RDS, same bundle as staging
+        r = self._external("postgres")
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        ups = [l for l in r["calls.log"].splitlines() if " up -d --wait --no-recreate " in l]
+        self.assertEqual(len(ups), 1, r["calls.log"]); self.assertTrue(ups[0].endswith("--no-recreate redis"), ups[0])
+        self.assertIn("postgres is external in this environment", r["scenario.log"])
+        self.assertIn(" run --rm --no-deps app-blue php artisan migrate --force", r["calls.log"])   # still migrated
+
+    def test_every_stateful_service_may_be_external(self):
+        r = self._external("redis postgres")
+        self.assertEqual(r["scenario_rc"], 0, r["scenario.log"])
+        self.assertNotIn(" up -d --wait --no-recreate", r["calls.log"])
+
+    def test_unknown_external_service_aborts_before_anything_starts(self):
+        r = self._external("postgre")
+        self.assertNotEqual(r["scenario_rc"], 0); self.assertIn("'postgre', which is not in STATEFUL_SERVICES", r["scenario.log"])
+        self.assertNotIn(" up -d ", r["calls.log"]); self.assertNotIn("active_slot", r)
+
     def test_stateful_services_are_never_recreated_by_a_deploy(self):   # regression: moved image tag would wipe Redis
         r = self.run_scenario("sed -i 's/^STATEFUL_SERVICES=.*/STATEFUL_SERVICES=\"postgres redis\"/' /bundle/deploy.env && "
                               '"$R" --env staging --action deploy --tag "$A"')
