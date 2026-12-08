@@ -20,7 +20,7 @@ class TemplateTests(unittest.TestCase):
         for rel in ["github/workflows/ci.yml", "github/workflows/_release.ssm.yml", "github/workflows/_release.ssh.yml",
                     "github/workflows/deploy-staging.yml", "github/workflows/deploy-production.yml", "github/workflows/rollback.yml",
                     "github/dependabot.yml", "deploy/release.sh", "deploy/deploy.sh", "deploy/deploy.env", "deploy/bootstrap.sh",
-                    "deploy/docker-compose.yml", "deploy/Dockerfile.release", "deploy/SETUP.md",
+                    "deploy/docker-compose.yml", "deploy/Dockerfile.release", "deploy/SETUP.md", "deploy/check-migrations.php",
                     "aws/app-shared.cfn.yml", "aws/app-env.cfn.yml"]:
             self.assertTrue((T / rel).is_file(), rel)
 
@@ -192,3 +192,22 @@ class TemplateTests(unittest.TestCase):
             with self.subTest(script=s):
                 self.assertTrue(text.startswith("#!/usr/bin/env bash")); self.assertIn("set -euo pipefail", text)
                 self.assertTrue(p.stat().st_mode & 0o111, f"{s} must be executable in git")
+
+    def test_ci_checks_destructive_migrations_on_pull_requests_only_and_without_injection(self):
+        ci = yaml.safe_load((WF / "ci.yml").read_text())
+        steps = ci["jobs"]["quality"]["steps"]
+        step = next(s for s in steps if "xpand and contract" in s.get("name", ""))
+        self.assertEqual(step["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(step["env"], {"BASE_REF": "${{ github.base_ref }}"})
+        self.assertNotIn("${{", step["run"], "untrusted values reach run: only through env:")
+        self.assertIn("deploy/check-migrations.php", step["run"])
+        larastan = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Static analysis"))
+        self.assertLess(steps.index(step), larastan)
+        self.assertTrue((T / "deploy/check-migrations.php").read_text().startswith("<?php"))
+
+    def test_larastan_result_cache_is_pinned_and_not_keyed_on_untrusted_input(self):
+        ci = yaml.safe_load((WF / "ci.yml").read_text())
+        cache = next(s for s in ci["jobs"]["quality"]["steps"] if s.get("name") == "Larastan result cache")
+        self.assertRegex(cache["uses"], r"^actions/cache@[0-9a-f]{40}$")
+        self.assertNotIn("github.head_ref", cache["with"]["key"] + cache["with"]["restore-keys"])
+        self.assertNotIn("secrets.", cache["with"]["key"])

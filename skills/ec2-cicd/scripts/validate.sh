@@ -6,6 +6,7 @@ set -uo pipefail
 P="$(cd "${1:?usage: validate.sh <project-dir>}" && pwd)"
 ACTIONLINT=rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 SHELLCHECK=koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+PHP=php@sha256:d64c04fbee7a93c48226fe40380b5e121856d90739dadb7c74574f9995338700   # php:8.4-cli-alpine
 fail=0
 check() { if [ "$2" = 0 ]; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi; }
 
@@ -28,6 +29,16 @@ docker run --rm -v "$P:/repo:ro" -w /repo "$ACTIONLINT" -color=false; check "act
 
 docker run --rm -v "$P/deploy:/mnt:ro" -w /mnt "$SHELLCHECK" -x -S style release.sh deploy.sh bootstrap.sh
 check "shellcheck deploy/*.sh" $?
+
+# Optional files of the production cutover (templates/cutover, templates/deploy/check-migrations.php).
+if [ -d "$P/deploy/cutover" ]; then
+  docker run --rm -v "$P/deploy/cutover:/mnt:ro" -w /mnt "$SHELLCHECK" -x -S style ./*.sh
+  check "shellcheck deploy/cutover/*.sh" $?
+fi
+if [ -f "$P/deploy/check-migrations.php" ]; then
+  docker run --rm -v "$P/deploy:/mnt:ro" "$PHP" php -l /mnt/check-migrations.php >/dev/null
+  check "php -l deploy/check-migrations.php" $?
+fi
 
 if [ -d "$P/deploy/aws" ]; then
   docker run --rm -v "$P/deploy/aws:/cfn:ro" python:3.12-slim sh -c \
