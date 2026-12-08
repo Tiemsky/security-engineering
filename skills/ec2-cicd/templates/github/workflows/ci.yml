@@ -65,6 +65,30 @@ jobs:
       - name: Code style (Pint)
         run: vendor/bin/pint --test
 
+      # Expand and contract: the previous release keeps serving during the blue/green switch and after a rollback,
+      # so a migration must not drop or rename what it still reads. Only the migrations this PR adds or changes
+      # are examined (see deploy/check-migrations.php for the reviewed-exception comment).
+      - name: Destructive migrations (expand and contract)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          mapfile -t files < <(git diff --name-only --diff-filter=AM FETCH_HEAD HEAD -- database/migrations)
+          if [ "${#files[@]}" -eq 0 ]; then echo "no migration added or changed"; exit 0; fi
+          php deploy/check-migrations.php "${files[@]}"
+
+      # Larastan's result cache (the default tmpDir): a re-run only re-analyses what changed. Composer and npm
+      # caches are already handled by ramsey/composer-install and setup-node.
+      - name: Larastan result cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/phpstan
+          key: phpstan-${{ runner.os }}-${{ hashFiles('composer.lock', 'phpstan.neon', 'phpstan.neon.dist') }}-${{ github.sha }}
+          restore-keys: |
+            phpstan-${{ runner.os }}-${{ hashFiles('composer.lock', 'phpstan.neon', 'phpstan.neon.dist') }}-
+            phpstan-${{ runner.os }}-
+
       - name: Static analysis (Larastan)
         run: |
           if [ -x vendor/bin/phpstan ]; then

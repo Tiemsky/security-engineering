@@ -33,6 +33,8 @@ par un contrôle de configuration qui dit exactement quelle variable manque et o
 | **A. Nouveau projet** (rien ne tourne encore sur la machine) | 1 → 2 → 3 → 4 → **5A** → 6 → 7 → **8A** → 9 → 10 |
 | **B. Projet existant** à migrer (un ancien déploiement tourne déjà) | 1 → 2 → 3 → 4 → **5B** → 6 → 7 → **8B** → 9 → 10 → **11** |
 
+| **C. Production existante ailleurs** à basculer vers cette machine (DNS chez un tiers) | parcours A ou B jusqu'à l'étape 7 en `production`, puis la section **Bascule d'une production existante** |
+
 Fais d'abord **staging** de bout en bout, puis recommence les étapes 3 à 10 avec `production`.
 
 ---
@@ -358,6 +360,51 @@ Sur la machine, **avant** le déploiement : `sudo touch /opt/__APP__/<env>/state
 rollbacks suivants ne démarrent ni worker ni planificateur (le journal l'indique : `workers PAUSED`). Pour les
 démarrer : `sudo rm /opt/__APP__/<env>/state/workers_paused`, puis relancer le déploiement du même commit.
 ⚠️ Deux installations branchées sur la même base ne doivent jamais avoir leurs workers actifs en même temps.
+
+## Bascule d'une production existante vers cette machine
+
+À lire quand la production tourne déjà ailleurs (ancien serveur, ancienne base) et que le DNS n'est pas à toi (registre,
+administration). Principe : la nouvelle production se construit **à côté**, se teste sans DNS, et le DNS ne change qu'à la
+fin. L'ancien serveur n'est jamais touché : le retour arrière est de repointer le DNS. Les scripts sont dans
+`templates/cutover/` du skill (à copier dans `deploy/cutover/`) et sont testés ; chacun refuse d'agir quand une garde échoue.
+
+| # | Étape | Où | Garde |
+|---|---|---|---|
+| 1 | Préparer `DB_HOST_NEXT`, `DB_USERNAME_NEXT`, `DB_PASSWORD_NEXT` dans `/__APP__/production/` (§5) | CloudShell | — |
+| 2 | `PREFIX=/__APP__/production EXPECT_DB=<base> EXPECT_HOST_GLOB='<motif RDS>' bash promote-params.sh` : copie `*_NEXT` vers les paramètres actifs, ajoute `DB_SSLMODE=require` et `EXTERNAL_SERVICES=postgres` | CloudShell | S'arrête **sans rien écrire** si l'hôte n'est pas la base RDS attendue, si la base n'est pas `EXPECT_DB`, ou s'il manque un identifiant. N'affiche jamais le mot de passe, affiche les versions pour le retour arrière |
+| 3 | Poser le marqueur des workers **avant** le premier déploiement (section précédente) | serveur | Deux installations sur une même base n'ont jamais leurs workers actifs ensemble |
+| 4 | *Deploy production*, `migrate` coché : migrations sur la **copie** de la base, puis bascule du slot local | GitHub | Une migration en échec ne bascule rien |
+| 5 | Vérifier en lecture seule : conteneur sain, `/up` en 200 sur le port du slot, `.env` visant la bonne base (sans mot de passe), migrations toutes jouées, aucun worker | serveur | — |
+| 6 | Vhosts : `sudo bash apache-vhosts.sh <hôte>:<fichier-upstream> [...]` (un ou plusieurs sites). Test sans DNS : `curl -H 'Host: <hôte>' http://127.0.0.1/up` sur la machine (appel local, sans redirection) | serveur | Sauvegarde, `configtest` avant rechargement, restauration complète si refusé ; un certificat invalide est refusé **avant** toute modification |
+| 7 | Certificats si le domaine appartient à un tiers : voir ci-dessous | serveur + tiers | Refuse de lancer certbot tant que les CNAME ne sont pas publiés |
+| 8 | Comparer les données : la copie de la base date d'un jour donné, l'ancien serveur a écrit depuis. Décider d'une fenêtre sans écriture ou d'une dernière synchronisation | — | Ce qui s'écrit sur la nouvelle base après la bascule n'existe pas sur l'ancienne |
+| 9 | Bascule : retirer le marqueur des workers, **redéployer le même commit**, puis le tiers change le DNS (TTL à 300 s la veille). L'ancien serveur relaie pendant la propagation | serveur, tiers | — |
+
+**Certificats avant le changement de DNS** (domaine d'un tiers). `certbot --apache` et HTTP-01 exigent que le nom vise déjà
+la machine : impossible. On utilise la validation DNS-01 **déléguée** :
+1. Le tiers publie une fois, TTL 300 s, `_acme-challenge.<hôte>` CNAME `<étiquette>.acme.<ta-zone>` (un par nom). Demande-lui
+   aussi s'il existe un enregistrement CAA qui restreint les autorités de certification. Les noms `*.acme.<ta-zone>` n'ont
+   aucun enregistrement : le hook y écrit le TXT le temps de la validation.
+2. `aws cloudformation deploy --template-file acme-dns.cfn.yml --capabilities CAPABILITY_IAM --parameter-overrides InstanceRoleName=<rôle>
+   HostedZoneId=<zone> ChallengeNames=<étiquette>.acme.<ta-zone>,...` : ajoute au rôle de l'instance le droit d'écrire des TXT sur
+   **ces noms seulement**, dans **cette zone seulement**.
+3. Sur la machine (certbot, dnsutils et l'AWS CLI présents) : `ACME_EMAIL=<équipe> HOSTED_ZONE_ID=<zone> ALIAS_ZONE=<ta-zone>
+   ACME_DOMAINS="<hôte>=<étiquette> ..." ACME_CONF=/etc/__APP__/acme.conf HOOK_DEST=/usr/local/sbin/__APP__-acme-dns-hook STAGING=1
+   sudo -E bash issue-certs.sh` (essai sans quota), puis la même commande sans `STAGING=1`. Le certificat est nommé d'après
+   l'hôte, comme `apache-vhosts.sh` l'attend. Relancer ensuite `apache-vhosts.sh` pour créer les vhosts `:443`.
+4. Le renouvellement est automatique (minuteur de certbot, hook de rechargement d'Apache installé) : contrôler avec
+   `sudo certbot renew --dry-run`.
+
+À retenir (appris en conditions réelles) :
+- Un certificat illisible, expiré, d'un autre nom ou sans sa clé **passe `configtest` mais fait échouer le rechargement
+  d'Apache**, donc tous ses sites : `apache-vhosts.sh` le vérifie avant d'écrire quoi que ce soit.
+- `LimitRequestBody` n'est pas appliqué par Apache en mandataire : la taille des envois se limite dans l'application.
+- L'AWS CLI installée par snap (`/snap/bin/aws`) n'est pas dans le `PATH` du minuteur de certbot : le hook la retrouve seul.
+- Le workflow *Deploy production* n'apparaît (et ne se lance) qu'une fois ses fichiers sur la branche par défaut : la PR
+  `develop` → `main` est un prérequis, sans effet de déploiement tant que le déclencheur est manuel.
+- Pour vérifier la base réellement visée, lire le `.env` rendu sur la machine (`/opt/__APP__/<env>/shared/.env`) en filtrant les
+  clés `DB_HOST`, `DB_DATABASE`, `DB_USERNAME`, `DB_SSLMODE`, `APP_ENV`, `APP_DEBUG` : jamais `DB_PASSWORD`.
+- Le test des scripts sans réseau ne prouve pas l'émission réelle par Let's Encrypt : l'essai `STAGING=1` la prouve.
 
 ## 12. Au quotidien : ajouter, modifier ou supprimer une variable
 

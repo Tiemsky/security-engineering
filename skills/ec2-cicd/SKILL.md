@@ -41,6 +41,10 @@ Read before writing anything, and quote what you found in the report:
 7. Hosting facts — ask only what the repo cannot tell: EC2 or not (→ SSM or SSH mode), AWS region,
    proxy on the host (Apache or Nginx), other apps on the same host and their blue/green ports
    (pick free ports; never reuse another app's), TLS location (vhost or ALB).
+8. Is a **production already live elsewhere** (old server, old database)? Who owns the DNS and the certificates
+   (you, or a third party such as a registry or an administration with a slow change process and TTL)? If it is
+   moving, read the SETUP.md section "Bascule d'une production existante" and plan the cutover scripts
+   (`templates/cutover/`) before promising a date: DNS and CNAME requests to a third party set the pace.
 
 ## 5. Detailed workflow
 0. **Next.js front end?** Apply the Laravel steps below with the files of `templates/nextjs/` replacing the
@@ -60,7 +64,9 @@ Read before writing anything, and quote what you found in the report:
    | `github/workflows/_release.ssm.yml` **or** `_release.ssh.yml` | `.github/workflows/_release.yml` |
    | `github/dependabot.yml` | `.github/dependabot.yml` (merge with an existing one) |
    | `deploy/*` (release.sh, deploy.sh, deploy.env, bootstrap.sh, docker-compose.yml, Dockerfile.release, SETUP.md) | `deploy/` |
+   | `deploy/check-migrations.php` (Laravel; run by the CI step "Destructive migrations" on pull requests) | `deploy/` |
    | `aws/*.cfn.yml` (SSM mode only) | `deploy/aws/` |
+   | `cutover/*` (only when a **live production moves from another server or database** and the DNS is not yours: `apache-vhosts.sh`, `promote-params.sh`, `issue-certs.sh` + `acme-dns-hook.sh` + `acme-dns.cfn.yml`) | `deploy/cutover/` (`acme-dns.cfn.yml` also deployable from there) |
 
 4. **Fill every `__PLACEHOLDER__`** from discovery: `__APP__` (lowercase slug), `__PHP_VERSION__`,
    `__PHP_EXTENSIONS__` (same as the image), `__DOCKERFILE__`, `__CONTAINER_PORT__`, `__STATEFUL_SERVICES__`,
@@ -121,6 +127,10 @@ Read before writing anything, and quote what you found in the report:
 - Host-script behaviour (blue/green switch, failed health check, proxy configtest failure, failed migration,
   rollback, argument injection, SSM `.env` rendering) is covered by this repo's `tests/ec2_cicd` — do not fork
   `release.sh`/`deploy.sh` per project; improve the template and its tests instead.
+- `deploy/check-migrations.php` (destructive `up()` operations, reviewed-exception comment) and `templates/cutover/`
+  (Apache vhost installer on a real Apache, DNS-01 hook and certificate issuance, SSM parameter promotion with guards)
+  are executed by `tests/ec2_cicd/test_migration_check.py` and `test_cutover.py`. These do **not** prove a real Let's
+  Encrypt issuance: say so, and require the `STAGING=1` trial on the host before the real one.
 - Human acceptance, listed in SETUP.md: first staging release, then a staging rollback, then production.
   `workflow_dispatch` workflows (`rollback.yml`, manual production) only get a UI button once the file is on the
   default branch: say so in the report, and test the first rollback on the host (SETUP.md §9A).
@@ -132,6 +142,13 @@ Read before writing anything, and quote what you found in the report:
   this existed need one manual cleanup, and projects need the new `deploy/deploy.sh`.
 - Moving an app that shares its database with a still-running installation: create `state/workers_paused` on the
   new host before the first deploy; never run two sets of workers/schedulers on one database.
+- CI step "Destructive migrations" fails on a pull request → expand and contract: ship the new structure first,
+  drop or rename in a later release (the previous release keeps serving during the switch and after a rollback).
+  A reviewed exception is a `// ec2-cicd: destructive-ok <reason>` comment in the migration; never disable the step.
+- A TLS certificate that is unreadable, expired, for another name or without its key passes `apache2ctl configtest`
+  but makes the Apache reload fail for every site: use `cutover/apache-vhosts.sh`, which refuses it before writing.
+- A production domain owned by a third party cannot use `certbot --apache` or HTTP-01 before the cutover: use the
+  DNS-01 delegation of `templates/cutover/` (CNAME `_acme-challenge` → a name in your own zone).
 - A deploy never recreates stateful services (`--no-recreate`); do not compare only config hashes — a moved image
   tag also recreates containers.
 - Required reviewers refused by the GitHub plan → production stays `workflow_dispatch` only; never leave a

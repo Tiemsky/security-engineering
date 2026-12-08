@@ -39,3 +39,5 @@ For each row: current state (quote the file/line), target, risk if left as is.
 | 14 | Traceability | `deployment_event` per transition; SSM command id in the run summary |
 | 15 | Concurrency | One release per environment at a time, never cancelled mid-way |
 | 16 | Container hardening | `no-new-privileges`, non-root app user where the image allows, log rotation |
+| 17 | Destructive migrations | PR check on `up()` only (drop, rename, type change, destructive SQL); reviewed exception is an in-file comment with a reason; expand and contract across releases |
+| 18 | Cutover of a live production | New production built beside the old one, tested without DNS (loopback), DNS last; parameters promoted by a guarded script; vhosts and certificates installed by scripts that refuse an invalid state before writing; old server untouched until the end |
